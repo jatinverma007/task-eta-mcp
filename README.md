@@ -12,7 +12,7 @@ An MCP server that shows how long your AI's current task will take:
 - **Steps done out of total**, for example 3 of 7
 - **Estimated time left**, which counts down live and is re-estimated each time a step finishes
 
-Works with any MCP client: Codex (CLI, IDE extension, ChatGPT desktop app), Claude Code, Claude Desktop, claude.ai, ChatGPT, Cursor, VS Code.
+Works with any MCP client: Claude Code, Codex (CLI, IDE extension, ChatGPT desktop app), Claude Desktop, Cursor, VS Code, and ChatGPT or claude.ai through a remote server.
 
 ```
 Add biometric login — ⏱ 4m 12s elapsed · 3/7 steps · ~5m 36s left
@@ -62,7 +62,8 @@ It's an estimate, not a promise: it's rough after the first step, gets better as
 |---|---|
 | Several chats share one server (Claude Desktop runs one for all chats) | Calls without `task_id` are refused when more than one task is running, with a list of running tasks and their ids. It never guesses. |
 | Model switched mid-task, or the AI lost the id | `get_progress` with no id lists running tasks so the AI can continue the right one. Starting the same plan again within 10 minutes continues the existing task instead of creating a duplicate. |
-| You press Stop, or the AI stops reporting | After much longer than the current step should take (at least 15 min) the card shows **No updates** instead of a countdown. After 2 hours idle it shows **Interrupted**. |
+| You press Stop, or the AI stops reporting | After much longer than the current step should take (at least 15 min) the card shows **No updates** instead of a countdown. After 2 hours idle it shows **Interrupted**. You can also close it yourself with **Mark done** or **Stop** on the dashboard. |
+| The AI changed its plan and started a new task instead of updating the old one | Once the old task has had no progress for 10 minutes and the same app has started a newer task, the old one is shown as **Interrupted (replaced by a newer task)**. Worth a look: the new plan may have dropped some of the original steps. |
 | The app closes or the server process exits | The task shows **Interrupted (the app closed)** straight away. |
 | All steps done but `finish_task` never called | Shown as **Done** after 2 minutes. |
 | Step times vary a lot (approval waits, laptop asleep) | Shows a likely range, e.g. "~6m left · likely 3m–12m", instead of one confident number. |
@@ -74,16 +75,17 @@ None of these states overwrite the saved task: if the AI comes back and continue
 
 | Client | What you see |
 |---|---|
-| **Claude (web, desktop)**, **ChatGPT**, **VS Code**, **Goose** | A live progress card right in the chat (MCP Apps). It counts down and refreshes itself. |
-| **Codex CLI, Claude Code, Cursor**, any text-only client | The status line after each tool call, plus a **live dashboard** at <http://127.0.0.1:4545> you can keep open beside the terminal. It shows tasks from every session on your computer; the browser tab title and icon show the time left. |
+| Every client | The status line after each tool call, e.g. `⏱ 4m 12s elapsed · 3/7 steps · ~5m 36s left`. |
+| Local installs (Claude Code, Codex, Claude Desktop, Cursor, VS Code) | A **live dashboard** at <http://127.0.0.1:4545> you can keep open beside your work. It shows tasks from every session on your computer; the browser tab title and icon show the time left. |
+| Apps that support in-chat UI ([MCP Apps](https://modelcontextprotocol.io/extensions/apps)) | A live progress card inside the chat. Support varies by app and version, so if you don't see one, use the dashboard. |
 
-The dashboard is served while an AI session with task-eta is open. To keep it up all the time, run it on its own:
+The dashboard is served by task-eta itself, so it's only there while an AI session with task-eta is running. Some apps start task-eta only when the AI first uses it. To keep the dashboard up all the time, run it on its own:
 
 ```bash
 npx -y task-eta-mcp@latest dashboard
 ```
 
-Running tasks show as live cards with time per step; finished and stopped tasks collapse into rows you can expand. **Clear finished** removes old ones.
+Running tasks show as live cards with time per step; finished and stopped tasks collapse into rows you can expand. Hover a running card for **Mark done** and **Stop**; **Clear finished** removes old ones.
 
 ## Install
 
@@ -102,7 +104,7 @@ or add to `~/.codex/config.toml`:
 ```toml
 [mcp_servers.task-eta]
 command = "npx"
-args = ["-y", "task-eta-mcp"]
+args = ["-y", "task-eta-mcp@latest"]
 ```
 
 ### Claude Code
@@ -113,7 +115,7 @@ claude mcp add --scope user task-eta -- npx -y task-eta-mcp@latest
 
 ### Claude Desktop
 
-Settings → Developer → Edit Config, then add to `claude_desktop_config.json` and restart:
+Open `claude_desktop_config.json` (in the app: Settings → Developer → Edit Config; or on macOS, `~/Library/Application Support/Claude/claude_desktop_config.json`), add the block below, then quit Claude completely (Cmd+Q) and reopen it:
 
 ```json
 {
@@ -123,14 +125,28 @@ Settings → Developer → Edit Config, then add to `claude_desktop_config.json`
 }
 ```
 
-### Cursor / VS Code
+If the app reports `spawn npx ENOENT`, it can't find Node.js: run `which npx` in Terminal and use that full path as `"command"` (e.g. `"/opt/homebrew/bin/npx"`).
 
-`.cursor/mcp.json` or `.vscode/mcp.json` (VS Code uses `"servers"` instead of `"mcpServers"`):
+### Cursor
+
+`~/.cursor/mcp.json` (all projects) or `.cursor/mcp.json` (one project):
 
 ```json
 {
   "mcpServers": {
     "task-eta": { "command": "npx", "args": ["-y", "task-eta-mcp@latest"] }
+  }
+}
+```
+
+### VS Code
+
+`.vscode/mcp.json`:
+
+```json
+{
+  "servers": {
+    "task-eta": { "type": "stdio", "command": "npx", "args": ["-y", "task-eta-mcp@latest"] }
   }
 }
 ```
@@ -161,17 +177,17 @@ Web apps can't launch a program on your computer, so they need the server runnin
    - **To host it for real:** deploy with the included `Dockerfile` to Render, Fly.io, Railway, Google Cloud Run or similar. Set `PUBLIC_URL` to the service's https address.
 
 2. Connect it:
-   - **ChatGPT:** Settings → Apps & Connectors → Advanced → turn on Developer mode, then create a connector with URL `https://your-domain.example/mcp` and authentication *None*. Availability depends on your ChatGPT plan, and on Business/Enterprise a workspace admin may need to allow developer mode first.
+   - **ChatGPT (web):** turn on Developer mode in Settings, then go to [chatgpt.com/plugins](https://chatgpt.com/plugins) → **+** → **Add custom MCP server**, with URL `https://your-domain.example/mcp` and authentication *None*. Menu names change often; see OpenAI's [Developer mode guide](https://developers.openai.com/api/docs/guides/developer-mode) if yours differ. Availability depends on your plan, and on Business/Enterprise a workspace admin may need to allow it first.
    - **claude.ai:** Settings → Connectors → Add custom connector, URL `https://your-domain.example/mcp`.
    - **Codex (remote):** `codex mcp add task-eta --url https://your-domain.example/mcp`, or in the ChatGPT desktop app: Settings → MCP servers → Add server → Streamable HTTP.
 
-In remote mode, task ids are random and the "list all tasks" page is turned off, so people only see tasks they hold a link to. Tasks are kept in memory for 24 hours (up to 1,000). There's no sign-in, so don't put secrets in task titles.
+In remote mode, task ids are random and listing all tasks is always turned off, so people only see tasks they hold a link to. Tasks are kept in memory for 24 hours (up to 1,000). There's no sign-in, so anyone with a task's link can see it: don't put secrets in task titles or notes.
 
 ## Make sure the AI actually uses it
 
-The server tells clients when to call its tools, but some clients don't pass those instructions to the model. If the AI forgets, add a line to your project instructions (`AGENTS.md` for Codex, `CLAUDE.md` for Claude Code, custom instructions in ChatGPT):
+The AI decides when to use tools, and some apps don't pass task-eta's built-in instructions to the model. The most reliable way is to say it: *"Use task-eta to track this: …"*. To make it automatic, add this to your instructions (`~/.codex/AGENTS.md` for Codex, `~/.claude/CLAUDE.md` for Claude Code, your profile preferences in the Claude apps, custom instructions in ChatGPT):
 
-> For any task with 3 or more steps, use the task-eta tools: call `start_task` with your planned steps first, `complete_step` after each step, and `finish_task` at the end. Show me the status line each time.
+> For any task with 3 or more steps, use the task-eta tools: call `start_task` with your planned steps (sized small, medium or large) first, `complete_step` with the task_id after each step, and `finish_task` at the end. If the plan changes, update the same task instead of starting a new one.
 
 ## Options
 
@@ -181,9 +197,10 @@ The server tells clients when to call its tools, but some clients don't pass tho
 | `--http` | off | Remote mode: Streamable HTTP at `/mcp` |
 | `--port`, `PORT` / `TASK_ETA_PORT` | 3000 remote, 4545 dashboard | Port |
 | `--host` | `127.0.0.1` | Listen address (`0.0.0.0` when deploying) |
-| `--public-url`, `PUBLIC_URL` | — | Base URL used in task links (remote mode) |
+| `--public-url`, `PUBLIC_URL` | — | Remote mode: your public address. Used in task links, and requests for that hostname are accepted |
 | `--no-dashboard`, `TASK_ETA_DASHBOARD=0` | dashboard on | Local mode: don't serve the dashboard |
 | `TASK_ETA_DIR` | `~/.task-eta/tasks` | Local mode: where tasks are saved so one dashboard can show every session |
+| `-h`, `--help` | — | Show all options |
 
 ## Similar tools
 
@@ -191,14 +208,33 @@ The server tells clients when to call its tools, but some clients don't pass tho
 - [task-progress-bar](https://pypi.org/project/task-progress-bar-claude/): a zero-token progress bar in Claude Code's status line, built from its native task list.
 - Session dashboards such as cctop or Agent Cockpit show what agents are doing (tokens, tool calls); task-eta shows when they'll finish.
 
-## Publish it so anyone can install
+## Troubleshooting
+
+| Problem | Fix |
+|---|---|
+| The dashboard says "refused to connect" | No AI session with task-eta is running right now, or it hasn't used task-eta yet. Run `npx -y task-eta-mcp@latest dashboard` to keep it up. |
+| You're still getting an old version | npx keeps a cached copy. Run `rm -rf ~/.npm/_npx`, then restart your app. |
+| Claude Desktop: `spawn npx ENOENT` | Use the full path from `which npx` as the command (see [Claude Desktop](#claude-desktop)). |
+| The AI never starts a timer | Ask for it: *"Use task-eta to track this"*, or add the instruction above. |
+| "N tasks are running, so pass task_id" | Expected when several chats share one server (Claude Desktop): the AI should retry with the task_id it was given. |
+| A task is stuck on **No updates** | The AI stopped reporting. Use **Mark done** or **Stop** on the dashboard, or ask the AI to call `finish_task`. |
+| "403 Forbidden" through a tunnel | Start task-eta with `--public-url` set to the tunnel's https address. |
+
+## Privacy and cost
+
+- **Local mode** saves task titles, step names and notes as JSON files in `~/.task-eta/tasks` on your computer, and serves the dashboard only to your own machine. Nothing is sent anywhere else. Tasks older than 24 hours are deleted.
+- **Remote mode** keeps tasks in the server's memory only; see the note above about links.
+- **Cost:** each tool call uses a small number of tokens, a few per step.
+
+## Uninstall
 
 ```bash
-npm login
-npm publish            # rename in package.json first if "task-eta-mcp" is taken
+claude mcp remove --scope user task-eta   # Claude Code
+codex mcp remove task-eta                 # Codex
+rm -rf ~/.task-eta                        # saved tasks
 ```
 
-After that, the `npx -y task-eta-mcp@latest` commands above work for anyone. You can also list it in the official MCP Registry (registry.modelcontextprotocol.io) so clients can find it.
+For Claude Desktop, Cursor or VS Code, delete the `task-eta` entry from the config file.
 
 ## Project layout
 
@@ -214,7 +250,7 @@ test/             End-to-end tests with the official MCP client
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md). Releases are published to npm from GitHub Actions when a GitHub release is created.
+See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 

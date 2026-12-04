@@ -80,7 +80,7 @@ export interface Snapshot {
   rangeLowAt?: number;
   rangeHighAt?: number;
   /** Why the shown status differs from the stored one, if it does. */
-  autoStatus?: "auto-finished" | "idle" | "app-closed";
+  autoStatus?: "auto-finished" | "idle" | "app-closed" | "replaced";
   statusLine: string;
 }
 

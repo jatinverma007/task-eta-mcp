@@ -5,7 +5,7 @@ import { z } from "zod";
 import { AmbiguousTaskError, snapshot, type TaskStore } from "./store.js";
 
 export const NAME = "task-eta";
-export const VERSION = "1.2.2";
+export const VERSION = "1.2.3";
 const WIDGET_URI = "ui://task-eta/progress-v1.html";
 
 export const INSTRUCTIONS = `Task ETA shows the user how long your current piece of work will take.
@@ -13,7 +13,7 @@ Use it for any task with 3 or more steps or that will take more than about a min
 Always pass the task_id from start_task to every later call: one server may be shared by several chats, and calls without an id are refused when more than one task is running.
 1. Before starting, call start_task with a short title and your planned steps, in order. Give each step a size: "small" (quick look or edit), "medium" (typical step) or "large" (builds, full test runs, big changes). Add estimated_minutes if you have a rough idea of the total.
 2. Each time you finish a step, call complete_step (no arguments needed for the next step in order).
-3. If you pick up work that's already being tracked (for example after a model switch), call get_progress with no task_id to list running tasks and continue with that id instead of starting again. If you discover more work, call add_steps. If a planned step turns out to be unnecessary, call complete_step with skipped=true.
+3. One task per piece of work. If your plan changes, call add_steps or skip steps (complete_step with skipped=true) on the same task. Never start a second task for the same work; if you really must start over, call finish_task with outcome "cancelled" on the old one first. If you pick up work that's already being tracked (for example after a model switch), call get_progress with no task_id to list running tasks and continue with that id. If a planned step turns out to be unnecessary, call complete_step with skipped=true.
 4. When everything is finished, call finish_task (outcome "cancelled" if you stopped early).
 After each call, show the returned status line to the user unchanged. Honest sizes make the estimate accurate: a large step counts as 4 small ones.`;
 
@@ -146,7 +146,11 @@ export function createServer({ store, dashboardUrl }: ServerOptions): McpServer 
     },
     async ({ task_id }) => {
       try {
-        return reply(store.get(task_id));
+        const task = store.get(task_id);
+        const snap = store.view(task);
+        const lines = [`${snap.title} — ${snap.statusLine}`];
+        if (snap.status === "running" && snap.currentStep) lines.push(`Now: ${snap.currentStep}`);
+        return { content: [{ type: "text" as const, text: lines.join("\n") }], structuredContent: snap as unknown as Record<string, unknown> };
       } catch (e) {
         if (e instanceof AmbiguousTaskError) {
           const lines = e.candidates.map((t) => `• ${t.id} — ${t.title}: ${snapshot(t).statusLine}`);

@@ -25,6 +25,22 @@ export function handleDashboard(req: IncomingMessage, res: ServerResponse, store
     res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ removed }));
     return true;
   }
+  const close = path.match(/^\/api\/tasks\/([A-Za-z0-9_-]+)\/close$/);
+  if (req.method === "POST" && close) {
+    // Same protection as Clear finished: local dashboard only, custom header required.
+    if (!listAll || req.headers["x-task-eta"] !== "1") {
+      res.writeHead(403).end();
+      return true;
+    }
+    const outcome = new URL(req.url ?? "/", "http://x").searchParams.get("outcome") === "cancelled" ? "cancelled" : "done";
+    try {
+      const t = store.finish(close[1], outcome);
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(snapshot(t)));
+    } catch {
+      res.writeHead(404).end();
+    }
+    return true;
+  }
   if (req.method !== "GET" && req.method !== "HEAD") return false;
 
   const send = (status: number, type: string, body: string) => {
@@ -47,13 +63,15 @@ export function handleDashboard(req: IncomingMessage, res: ServerResponse, store
 
   if (path === "/api/tasks") {
     if (!listAll) return json(404, { error: "Listing is turned off on this server." }), true;
-    return json(200, store.list().map((t) => snapshot(t))), true;
+    const all = store.list();
+    const now = Date.now();
+    return json(200, all.map((t) => store.view(t, now, all))), true;
   }
 
   const one = path.match(/^\/api\/tasks\/([A-Za-z0-9_-]+)$/);
   if (one) {
     try {
-      return json(200, snapshot(store.get(one[1]))), true;
+      return json(200, store.view(store.get(one[1]))), true;
     } catch {
       return json(404, { error: "Task not found" }), true;
     }

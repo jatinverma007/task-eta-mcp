@@ -33,7 +33,10 @@ export class TaskView {
   private renderedKey = "";
   private announced = "";
 
-  constructor(snap: Snapshot, private opts: { collapsible: boolean }) {
+  constructor(
+    snap: Snapshot,
+    private opts: { collapsible: boolean; onClose?: (id: string, outcome: "done" | "cancelled") => void },
+  ) {
     this.el = document.createElement(opts.collapsible && snap.status !== "running" ? "details" : "section");
     this.update(snap);
   }
@@ -118,7 +121,15 @@ export class TaskView {
       : `${clock(s.startedAt)}–${clock(s.finishedAt ?? s.startedAt)}`;
     const meta = [src, when].filter(Boolean).join(" · ");
     const why =
-      s.autoStatus === "app-closed" ? " (the app closed)" : s.autoStatus === "idle" ? " (no updates for 2h)" : s.autoStatus === "auto-finished" ? " (all steps done)" : "";
+      s.autoStatus === "app-closed"
+        ? " (the app closed)"
+        : s.autoStatus === "idle"
+          ? " (no updates for 2h)"
+          : s.autoStatus === "auto-finished"
+            ? " (all steps done)"
+            : s.autoStatus === "replaced"
+              ? " (replaced by a newer task)"
+              : "";
     const summary =
       s.status === "done"
         ? `Finished in ${formatDuration(s.elapsedMs)}${why}`
@@ -143,10 +154,13 @@ export class TaskView {
     const steps = `<ol class="steps">${s.steps.map((st) => this.stepHtml(st)).join("")}</ol>`;
 
     if (running) {
+      const actions = this.opts.onClose
+        ? `<span class="actions"><button type="button" class="linkish" data-close="done" title="Mark this task as done">Mark done</button><button type="button" class="linkish" data-close="cancelled" title="Mark this task as stopped">Stop</button></span>`
+        : "";
       this.el.innerHTML = `
         <header>
           <div class="heading"><h2 class="title">${esc(s.title)}</h2><div class="meta">${esc(meta)}</div></div>
-          <span class="badge">${badge}</span>
+          <span class="head-right">${actions}<span class="badge">${badge}</span></span>
         </header>
         <div class="hero">
           <div><div class="remaining" aria-hidden="true"></div><div class="remaining-label" aria-hidden="true"></div></div>
@@ -179,6 +193,13 @@ export class TaskView {
         <p class="summary">${summary} · ${stepsText}</p>
         ${bar}${steps}`;
     }
+
+    this.el.querySelectorAll<HTMLButtonElement>("[data-close]").forEach((b) =>
+      b.addEventListener("click", () => {
+        b.disabled = true;
+        this.opts.onClose?.(s.id, b.dataset.close === "cancelled" ? "cancelled" : "done");
+      }),
+    );
 
     // Announce step changes to screen readers (not every second).
     const live = this.el.querySelector("[aria-live]");
@@ -216,6 +237,13 @@ header { display: flex; align-items: flex-start; justify-content: space-between;
 .heading { min-width: 0; }
 .title { font-size: 15px; font-weight: 600; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .meta { color: var(--muted); font-size: 12.5px; margin-top: 2px; }
+.head-right { display: flex; align-items: center; gap: 6px; flex: none; }
+.actions { display: flex; gap: 2px; opacity: 0; transition: opacity .15s ease; }
+.card:hover .actions, .card:focus-within .actions, [data-stalled] .actions { opacity: 1; }
+.linkish { background: none; border: 0; color: var(--muted); font: inherit; font-size: 12.5px; cursor: pointer; padding: 2px 6px; border-radius: 6px; }
+.linkish:hover { color: var(--fg); background: var(--track); }
+.linkish:focus-visible { outline: 2px solid var(--accent); opacity: 1; }
+.linkish:disabled { opacity: .5; cursor: default; }
 .badge { flex: none; font-size: 12px; font-weight: 500; padding: 2px 9px; border-radius: 999px; background: var(--track); color: var(--muted); }
 [data-status="running"] .badge { color: var(--accent); }
 [data-status="done"] .badge { color: var(--ok); }

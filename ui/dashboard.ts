@@ -19,9 +19,6 @@ style.textContent =
    .group-body.rows { gap: 0; background: var(--bg); border: 1px solid var(--line); border-radius: 14px; padding: 4px; }
    .group-body.rows .task { border: 0; background: transparent; }
    .group-body.rows .task + .task { border-top: 1px solid var(--line); border-radius: 0; }
-   .linkish { background: none; border: 0; color: var(--muted); font: inherit; font-size: 12.5px; cursor: pointer; padding: 2px 6px; border-radius: 6px; }
-   .linkish:hover { color: var(--fg); background: var(--track); }
-   .linkish:focus-visible { outline: 2px solid var(--accent); }
    .note { color: var(--muted); font-size: 13px; padding: 14px 16px; border: 1px dashed var(--line); border-radius: 14px; }
    code { font: 12.5px ui-monospace, SFMono-Regular, Menlo, monospace; background: var(--track); padding: 1px 5px; border-radius: 5px; }`;
 document.head.append(style);
@@ -46,7 +43,7 @@ function viewFor(s: Snapshot): TaskView {
   if (v && v.status === "running" && s.status !== "running") v = undefined;
   if (v) v.update(s);
   else {
-    v = new TaskView(s, { collapsible: true });
+    v = new TaskView(s, { collapsible: true, onClose: single ? undefined : closeTask });
     views.set(s.id, v);
   }
   return v;
@@ -112,6 +109,11 @@ function updateTabAndIcon(s: Snapshot | undefined) {
     document.head.append(link);
   }
   link.href = c.toDataURL("image/png");
+}
+
+async function closeTask(id: string, outcome: "done" | "cancelled") {
+  await fetch(`/api/tasks/${id}/close?outcome=${outcome}`, { method: "POST", headers: { "x-task-eta": "1" } }).catch(() => {});
+  refresh();
 }
 
 main.querySelector("#clear")?.addEventListener("click", async () => {

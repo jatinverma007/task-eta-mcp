@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.2.3
+- **Security:** remote mode (`--http`) never lists all tasks or allows clearing them. Behind a tunnel that makes requests look local, 1.2.2 could list every task to anyone with the tunnel address.
+- Dashboard: **Mark done** and **Stop** on running cards, to close tasks the AI left open. Closing or clearing is picked up by the AI's own server, so a stale copy can't bring a task back.
+- Tasks the AI abandoned by starting over are shown as **Interrupted (replaced by a newer task)**: no progress for 10 minutes, and the same app has started a newer task.
+- The AI is told to update the same task when its plan changes, rather than start a second one.
+- README: corrected install steps (Cursor, VS Code, Claude Desktop, ChatGPT), honest note on in-chat cards, troubleshooting, privacy and cost, uninstall. Neutral sample screenshot.
+
 ## 1.2.2
 - Remote mode behind a tunnel: `--public-url` now also tells the server to accept requests for that address, so cloudflared or ngrok work without rewriting the Host header.
 - README: one-line install section, `@latest` in every install command, corrected tunnel steps, Codex remote setup.

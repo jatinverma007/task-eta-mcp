@@ -30,6 +30,8 @@ export const TIMING = {
   firstStepStallMs: 30 * 60 * 1000,
   /** A repeated start_task with the same plan within this window continues the existing task. */
   duplicateWindowMs: 10 * 60 * 1000,
+  /** A task with no progress this long, after the same app started a newer one, is shown as replaced. */
+  replacedAfterMs: 10 * 60 * 1000,
 };
 
 /** True unless the process is known to have exited. */
@@ -65,7 +67,12 @@ const clip = (s: string) => s.trim().slice(0, LIMITS.maxText);
  * If the agent gave an up-front guess, it counts as one extra "sample" so the
  * first few estimates don't swing wildly, and it fades out as real steps finish.
  */
-export function snapshot(task: Task, now = Date.now(), alive: (pid: number) => boolean = processAlive): Snapshot {
+export function snapshot(
+  task: Task,
+  now = Date.now(),
+  alive: (pid: number) => boolean = processAlive,
+  extra: { replaced?: boolean } = {},
+): Snapshot {
   const total = task.steps.length;
   const finishedSteps = task.steps.filter((s) => s.status !== "pending");
   const done = task.steps.filter((s) => s.status === "done").length;
@@ -115,6 +122,8 @@ export function snapshot(task: Task, now = Date.now(), alive: (pid: number) => b
       [status, finishedAt, autoStatus] = ["interrupted", lastActivity, "idle"];
     } else if (task.ownerPid && task.ownerPid !== process.pid && !alive(task.ownerPid)) {
       [status, finishedAt, autoStatus] = ["interrupted", lastActivity, "app-closed"];
+    } else if (extra.replaced) {
+      [status, finishedAt, autoStatus] = ["interrupted", lastActivity, "replaced"];
     }
   }
 
@@ -233,8 +242,35 @@ export class TaskStore {
     if (this.dir) mkdirSync(this.dir, { recursive: true });
   }
 
-  private isLive(t: Task, now = Date.now()) {
-    return t.status === "running" && snapshot(t, now).status === "running";
+  private isLive(t: Task, now = Date.now(), all?: Task[]) {
+    return t.status === "running" && this.view(t, now, all).status === "running";
+  }
+
+  /**
+   * What a task looks like right now, including whether it was replaced: no progress for
+   * a while, and the same app has since started a newer task (the AI changed its plan and
+   * started over instead of updating this one).
+   */
+  view(t: Task, now = Date.now(), all: Task[] = this.list()): Snapshot {
+    let replaced = false;
+    const resolved = t.steps.some((s) => s.status !== "pending");
+    if (t.status === "running" && !resolved && now - t.updatedAt > TIMING.replacedAfterMs) {
+      replaced = all.some((u) => u.id !== t.id && u.source === t.source && u.ownerPid === t.ownerPid && u.startedAt > t.updatedAt);
+    }
+    return snapshot(t, now, processAlive, { replaced });
+  }
+
+  /**
+   * Picks up changes made by another process (the dashboard's Close button, or Clear
+   * finished) so this process never writes back a stale copy.
+   */
+  private sync() {
+    if (!this.dir) return;
+    for (const [id, mine] of this.tasks) {
+      const onDisk = this.readFile(id);
+      if (!onDisk) this.tasks.delete(id);
+      else if (onDisk.updatedAt > mine.updatedAt) this.tasks.set(id, onDisk);
+    }
   }
 
   static defaultDir(): string {
@@ -248,13 +284,15 @@ export class TaskStore {
    */
   create(title: string, steps: PlannedStep[], guessMinutes?: number, source?: string): { task: Task; reused: boolean } {
     this.prune();
+    this.sync();
     const now = Date.now();
     const planned = steps.slice(0, LIMITS.maxSteps).map(toStep).filter((s) => s.title);
     if (!planned.length) throw new Error("Give at least one step with a title.");
     const norm = (x: string) => x.trim().toLowerCase();
     const sig = JSON.stringify([norm(clip(title) || "Task"), planned.map((p) => norm(p.title))]);
+    const all = this.list();
     for (const t of this.tasks.values()) {
-      if (now - t.startedAt > TIMING.duplicateWindowMs || !this.isLive(t, now)) continue;
+      if (now - t.startedAt > TIMING.duplicateWindowMs || !this.isLive(t, now, all)) continue;
       if (JSON.stringify([norm(t.title), t.steps.map((p) => norm(p.title))]) === sig) {
         this.lastId = t.id;
         return { task: t, reused: true };
@@ -283,6 +321,7 @@ export class TaskStore {
    * shared by many chats, as in Claude Desktop) it refuses rather than guess.
    */
   get(id?: string): Task {
+    this.sync();
     if (id) {
       // Tasks owned by another process are re-read each time so they stay current.
       const task = this.tasks.get(id) ?? this.readFile(id);
@@ -290,7 +329,8 @@ export class TaskStore {
       return task;
     }
     if (this.requireId) throw new Error("Pass the task_id that start_task returned.");
-    const live = [...this.tasks.values()].filter((t) => this.isLive(t)).sort((a, b) => b.startedAt - a.startedAt);
+    const all = this.list();
+    const live = [...this.tasks.values()].filter((t) => this.isLive(t, Date.now(), all)).sort((a, b) => b.startedAt - a.startedAt);
     if (live.length > 1) throw new AmbiguousTaskError(live);
     const task = live[0] ?? (this.lastId ? this.tasks.get(this.lastId) : undefined);
     if (!task) throw new Error("No task is running. Call start_task first.");
@@ -299,7 +339,9 @@ export class TaskStore {
 
   /** Running tasks this process knows about, newest first. */
   running(): Task[] {
-    return [...this.tasks.values()].filter((t) => this.isLive(t)).sort((a, b) => b.startedAt - a.startedAt);
+    this.sync();
+    const all = this.list();
+    return [...this.tasks.values()].filter((t) => this.isLive(t, Date.now(), all)).sort((a, b) => b.startedAt - a.startedAt);
   }
 
   /** Takes over a task (e.g. after a restart) so changes are saved under this process. */
@@ -353,8 +395,9 @@ export class TaskStore {
   clearFinished(): number {
     let n = 0;
     const now = Date.now();
-    for (const t of this.list()) {
-      if (snapshot(t, now).status === "running") continue;
+    const all = this.list();
+    for (const t of all) {
+      if (this.view(t, now, all).status === "running") continue;
       this.tasks.delete(t.id);
       if (this.dir) rmSync(join(this.dir, `${t.id}.json`), { force: true });
       n++;
@@ -364,6 +407,7 @@ export class TaskStore {
 
   /** All tasks: this process's, plus any other process's when a directory is shared. */
   list(): Task[] {
+    this.sync();
     const all = new Map(this.tasks);
     if (this.dir) {
       for (const f of safeReaddir(this.dir)) {

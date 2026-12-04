@@ -75,7 +75,9 @@ if (positionals[0] === "dashboard") {
   const host = values.host!;
   const publicUrl = (values["public-url"] ?? process.env.PUBLIC_URL ?? (isLoopback(host) ? `http://${host}:${port}` : "")).replace(/\/$/, "");
   const store = new TaskStore({ requireId: true });
-  const listAll = isLoopback(host);
+  // Remote mode serves other people (often through a tunnel that makes every request look
+  // local), so never list all tasks or allow clearing them; each task is reachable by its link only.
+  const listAll = false;
   const mcp = toNodeHandler(createMcpHandler(() => createServer({ store, dashboardUrl: () => publicUrl || undefined })));
   // Bound to localhost (e.g. behind a tunnel): accept localhost, plus the public URL's
   // hostname so tunnels like cloudflared or ngrok work without rewriting the Host header.

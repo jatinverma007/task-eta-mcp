@@ -196,7 +196,79 @@ test("remote mode behind a tunnel accepts the public URL's host, nothing else", 
     assert.equal(await status("abc.trycloudflare.com"), 200);
     assert.equal(await status("localhost"), 200);
     assert.equal(await status("evil.example"), 403);
+    // Nobody can list every task through the tunnel, even when it looks local.
+    const list = (host) =>
+      new Promise((resolve, reject) => request({ host: "127.0.0.1", port, path: "/api/tasks", headers: { host } }, (r) => (r.resume(), resolve(r.statusCode))).on("error", reject).end());
+    assert.equal(await list("abc.trycloudflare.com"), 404);
+    assert.equal(await list("localhost"), 404);
   } finally {
     proc.kill();
   }
+});
+
+// ---- 1.2.3 ----
+import { TaskStore } from "../dist/store.js";
+import { writeFileSync } from "node:fs";
+
+async function startDashboard(dir) {
+  const port = 49500 + Math.floor(Math.random() * 400);
+  const proc = spawn(process.execPath, [entry, "dashboard", "--port", String(port)], { env: { ...process.env, TASK_ETA_DIR: dir }, stdio: ["ignore", "pipe", "pipe"] });
+  let out = "";
+  for (let i = 0; i < 50 && !out.includes("dashboard"); i++) await new Promise((r) => (proc.stdout.once("data", (d) => ((out += d), r())), setTimeout(r, 100)));
+  return { port, proc };
+}
+
+test("closing a task on the dashboard sticks, even though the AI's server has its own copy", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "eta-"));
+  const ai = await connect(dir);
+  const dash = await startDashboard(dir);
+  try {
+    const s = await ai.call("start_task", { title: "Leftover", steps: ["a", "b"] });
+    const id = s.structuredContent.id;
+
+    const blocked = await fetch(`http://127.0.0.1:${dash.port}/api/tasks/${id}/close?outcome=done`, { method: "POST" });
+    assert.equal(blocked.status, 403, "needs the dashboard's header, so other sites can't trigger it");
+
+    const ok = await fetch(`http://127.0.0.1:${dash.port}/api/tasks/${id}/close?outcome=cancelled`, { method: "POST", headers: { "x-task-eta": "1" } });
+    assert.equal(ok.status, 200);
+    assert.equal((await ok.json()).status, "cancelled");
+
+    // The AI's server sees it too and can't revive it with a stale copy.
+    const g = await ai.call("get_progress", { task_id: id });
+    assert.equal(g.structuredContent.status, "cancelled");
+    const late = await ai.call("complete_step", { task_id: id });
+    assert.ok(late.isError);
+    assert.equal(onDisk(dir, id).status, "cancelled");
+
+    // Clear finished removes it everywhere, including the AI server's memory.
+    await fetch(`http://127.0.0.1:${dash.port}/api/clear`, { method: "POST", headers: { "x-task-eta": "1" } });
+    const gone = await ai.call("get_progress", { task_id: id });
+    assert.ok(gone.isError);
+  } finally {
+    dash.proc.kill();
+    await ai.c.close();
+  }
+});
+
+test("a task with no progress is shown as replaced once the same app starts a newer one", () => {
+  const dir = mkdtempSync(join(tmpdir(), "eta-"));
+  const now = Date.now();
+  const m = 60_000;
+  const put = (t) => writeFileSync(join(dir, `${t.id}.json`), JSON.stringify(t));
+  const base = { status: "running", source: "claude-ai", ownerPid: process.pid };
+  put({ ...base, id: "old", title: "Plan A", startedAt: now - 15 * m, updatedAt: now - 15 * m, steps: [{ title: "a", status: "pending" }] });
+  put({ ...base, id: "new", title: "Plan B", startedAt: now - 12 * m, updatedAt: now - m, steps: [{ title: "x", status: "done", completedAt: now - m }, { title: "y", status: "pending" }] });
+  put({ ...base, id: "busy", title: "Has progress", startedAt: now - 20 * m, updatedAt: now - 14 * m, steps: [{ title: "a", status: "done", completedAt: now - 14 * m }, { title: "b", status: "pending" }] });
+  put({ ...base, id: "other", source: "codex-mcp-client", title: "Other app", startedAt: now - 15 * m, updatedAt: now - 15 * m, steps: [{ title: "a", status: "pending" }] });
+  put({ ...base, id: "fresh", title: "Just started", startedAt: now - 5 * m, updatedAt: now - 5 * m, steps: [{ title: "a", status: "pending" }] });
+
+  const store = new TaskStore({ dir });
+  const all = store.list();
+  const view = (id) => store.view(all.find((t) => t.id === id), now, all);
+  assert.equal(view("old").status, "interrupted");
+  assert.equal(view("old").autoStatus, "replaced");
+  assert.equal(view("new").status, "running");
+  assert.equal(view("busy").status, "running", "a task that made progress is never called replaced");
+  assert.equal(view("other").status, "running", "only a newer task from the same app counts");
+  assert.equal(view("fresh").status, "running", "too recent to call");
 });
