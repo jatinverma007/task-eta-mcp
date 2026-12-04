@@ -13,6 +13,8 @@ import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 const entry = new URL("../dist/index.js", import.meta.url).pathname;
 const call = async (c, name, args = {}) => c.callTool({ name, arguments: args });
 const text = (r) => r.content.map((b) => b.text).join("\n");
+// The full task snapshot rides in _meta (for app UIs), not in what the model reads.
+const snap = (r) => r._meta?.["task-eta/snapshot"];
 
 async function exercise(client, { expectSource = true } = {}) {
   const { tools } = await client.listTools();
@@ -27,58 +29,58 @@ async function exercise(client, { expectSource = true } = {}) {
 
   const s = await call(client, "start_task", { title: "Demo", steps: ["one", "two", "three", "four"], estimated_minutes: 2 });
   assert.ok(!s.isError, text(s));
-  const id = s.structuredContent.id;
-  assert.equal(s.structuredContent.basis, "guess");
+  const id = snap(s).id;
+  assert.equal(snap(s).basis, "guess");
   assert.match(text(s), /0\/4 steps · ~2m 00s left \(initial guess\)/);
 
   await sleep(300);
   const c1 = await call(client, "complete_step", { task_id: id, note: "ok" });
-  assert.equal(c1.structuredContent.done, 1);
-  assert.equal(c1.structuredContent.basis, "measured");
-  assert.ok(c1.structuredContent.remainingMs > 0);
+  assert.equal(snap(c1).done, 1);
+  assert.equal(snap(c1).basis, "measured");
+  assert.ok(snap(c1).remainingMs > 0);
 
   const a = await call(client, "add_steps", { task_id: id, steps: ["five"] });
-  assert.equal(a.structuredContent.total, 5);
+  assert.equal(snap(a).total, 5);
 
   const sk = await call(client, "complete_step", { task_id: id, step: 3, skipped: true });
-  assert.equal(sk.structuredContent.steps[2].status, "skipped");
+  assert.equal(snap(sk).steps[2].status, "skipped");
 
   // Locally, a single running task may be addressed without an id; remote mode always needs one.
   const g = await call(client, "get_progress", expectSource ? {} : { task_id: id });
-  assert.equal(g.structuredContent.id, id);
-  assert.equal(g.structuredContent.currentStep, "two");
+  assert.equal(snap(g).id, id);
+  assert.equal(snap(g).currentStep, "two");
 
   const bad = await call(client, "complete_step", { task_id: id, step: 99 });
   assert.ok(bad.isError);
 
   // Durations are recorded for finished steps; the client's name is kept.
-  assert.equal(typeof g.structuredContent.steps[0].durationMs, "number");
-  if (expectSource) assert.ok(g.structuredContent.source, "records which app started the task");
+  assert.equal(typeof snap(g).steps[0].durationMs, "number");
+  if (expectSource) assert.ok(snap(g).source, "records which app started the task");
 
   // Completing every step without finish_task reads "all steps done", not "over estimate".
   await call(client, "complete_step", { task_id: id });
   await call(client, "complete_step", { task_id: id });
   const all = await call(client, "complete_step", { task_id: id });
-  assert.equal(all.structuredContent.left, 0);
+  assert.equal(snap(all).left, 0);
   assert.match(text(all), /all steps done/);
 
   // Stopping early marks untouched steps "unreached", and the bar counts only done steps.
   const s2 = await call(client, "start_task", { title: "Stop me", steps: ["a", "b", "c"] });
-  await call(client, "complete_step", { task_id: s2.structuredContent.id });
-  const stopped = await call(client, "finish_task", { task_id: s2.structuredContent.id, outcome: "cancelled" });
-  assert.deepEqual(stopped.structuredContent.steps.map((x) => x.status), ["done", "unreached", "unreached"]);
-  assert.equal(stopped.structuredContent.done, 1);
+  await call(client, "complete_step", { task_id: snap(s2).id });
+  const stopped = await call(client, "finish_task", { task_id: snap(s2).id, outcome: "cancelled" });
+  assert.deepEqual(snap(stopped).steps.map((x) => x.status), ["done", "unreached", "unreached"]);
+  assert.equal(snap(stopped).done, 1);
 
   // Sized steps are accepted and kept.
   const sized = await call(client, "start_task", { title: "Sized", steps: [{ title: "Look", size: "small" }, { title: "Build", size: "large" }, "Report"] });
   assert.ok(!sized.isError, text(sized));
-  assert.deepEqual(sized.structuredContent.steps.map((x) => x.size ?? "medium"), ["small", "large", "medium"]);
-  await call(client, "add_steps", { task_id: sized.structuredContent.id, steps: [{ title: "Extra", size: "large" }] });
-  await call(client, "finish_task", { task_id: sized.structuredContent.id, outcome: "cancelled" });
+  assert.deepEqual(snap(sized).steps.map((x) => x.size ?? "medium"), ["small", "large", "medium"]);
+  await call(client, "add_steps", { task_id: snap(sized).id, steps: [{ title: "Extra", size: "large" }] });
+  await call(client, "finish_task", { task_id: snap(sized).id, outcome: "cancelled" });
 
   const f = await call(client, "finish_task", { task_id: id });
-  assert.equal(f.structuredContent.status, "done");
-  assert.equal(f.structuredContent.remainingMs, 0);
+  assert.equal(snap(f).status, "done");
+  assert.equal(snap(f).remainingMs, 0);
   assert.match(text(f), /finished/);
   return { id, startText: text(s) };
 }
@@ -91,7 +93,7 @@ test("stdio mode + local dashboard", async () => {
   await client.connect(transport);
   try {
   const { id, startText } = await exercise(client);
-  assert.match(startText, new RegExp(`Live countdown: http://127.0.0.1:${port}/t/${id}`));
+  assert.match(startText, new RegExp(`live: http://127.0.0.1:${port}/t/${id}`));
 
   const list = await (await fetch(`http://127.0.0.1:${port}/api/tasks`)).json();
   assert.ok(list.some((t) => t.id === id && t.status === "done"));
@@ -146,5 +148,21 @@ test("standalone dashboard command", async () => {
     assert.deepEqual(await (await fetch(`http://127.0.0.1:${port}/api/tasks`)).json(), []);
   } finally {
     proc.kill();
+  }
+});
+
+test("replies to the model are short; the full snapshot is only in _meta", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "eta-"));
+  const client = new Client({ name: "test", version: "1" });
+  await client.connect(new StdioClientTransport({ command: process.execPath, args: [entry, "--no-dashboard"], env: { ...process.env, TASK_ETA_DIR: dir } }));
+  try {
+    const s = await call(client, "start_task", { title: "Short", steps: ["a", "b", "c"] });
+    assert.equal(s.structuredContent, undefined, "nothing large for the model");
+    assert.ok(snap(s).id);
+    const r = await call(client, "complete_step", { task_id: snap(s).id });
+    assert.ok(text(r).length < 120, `reply was ${text(r).length} chars: ${text(r)}`);
+    assert.match(text(r), /^1\/3 steps|elapsed · 1\/3 steps/);
+  } finally {
+    await client.close();
   }
 });

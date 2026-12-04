@@ -98,6 +98,7 @@ export class TaskView {
     else if (remaining === null) label = "after the first step";
     else if (remaining < 0) label = "over the estimate";
     else if (s.basis === "guess") label = "left · initial guess";
+    else if (s.basis === "history") label = "left · from past runs";
     else if (s.rangeLowAt !== undefined && s.rangeHighAt !== undefined)
       label = `left · likely ${formatDuration(Math.max(0, s.rangeLowAt - now))}–${formatDuration(Math.max(0, s.rangeHighAt - now))}`;
     set(".remaining-label", label);

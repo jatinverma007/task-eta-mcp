@@ -28,8 +28,9 @@ function show(snap: Snapshot) {
   }
 }
 
-function snapshotFrom(result: { structuredContent?: unknown } | undefined): Snapshot | null {
-  const sc = result?.structuredContent as Partial<Snapshot> | undefined;
+// The server puts the full snapshot in _meta (shown to apps, not to the model).
+function snapshotFrom(result: { structuredContent?: unknown; _meta?: Record<string, unknown> } | undefined): Snapshot | null {
+  const sc = (result?._meta?.["task-eta/snapshot"] ?? result?.structuredContent) as Partial<Snapshot> | undefined;
   return sc && typeof sc.id === "string" && Array.isArray(sc.steps) ? (sc as Snapshot) : null;
 }
 

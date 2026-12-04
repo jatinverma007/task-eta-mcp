@@ -2,20 +2,21 @@ import { readFileSync } from "node:fs";
 import { McpServer } from "@modelcontextprotocol/server";
 import { registerAppResource, registerAppTool, RESOURCE_MIME_TYPE } from "@modelcontextprotocol/ext-apps/server";
 import { z } from "zod";
-import { AmbiguousTaskError, snapshot, type TaskStore } from "./store.js";
+import { AmbiguousTaskError, type TaskStore } from "./store.js";
 
 export const NAME = "task-eta";
-export const VERSION = "1.2.3";
+export const VERSION = "1.3.0";
 const WIDGET_URI = "ui://task-eta/progress-v1.html";
+/** Where the full task snapshot goes in tool results (for the in-chat card, not the model). */
+export const SNAPSHOT_META = "task-eta/snapshot";
 
-export const INSTRUCTIONS = `Task ETA shows the user how long your current piece of work will take.
-Use it for any task with 3 or more steps or that will take more than about a minute.
-Always pass the task_id from start_task to every later call: one server may be shared by several chats, and calls without an id are refused when more than one task is running.
-1. Before starting, call start_task with a short title and your planned steps, in order. Give each step a size: "small" (quick look or edit), "medium" (typical step) or "large" (builds, full test runs, big changes). Add estimated_minutes if you have a rough idea of the total.
-2. Each time you finish a step, call complete_step (no arguments needed for the next step in order).
-3. One task per piece of work. If your plan changes, call add_steps or skip steps (complete_step with skipped=true) on the same task. Never start a second task for the same work; if you really must start over, call finish_task with outcome "cancelled" on the old one first. If you pick up work that's already being tracked (for example after a model switch), call get_progress with no task_id to list running tasks and continue with that id. If a planned step turns out to be unnecessary, call complete_step with skipped=true.
-4. When everything is finished, call finish_task (outcome "cancelled" if you stopped early).
-After each call, show the returned status line to the user unchanged. Honest sizes make the estimate accurate: a large step counts as 4 small ones.`;
+// Kept short on purpose: instructions and tool descriptions are sent with every request.
+export const INSTRUCTIONS = `task-eta shows the user an ETA for multi-step work (3+ steps).
+1. start_task with a title and planned steps. Size steps: small, medium (default), large (builds, test runs).
+2. After each step, complete_step with the task_id. Always pass task_id.
+3. Plan changed? add_steps, or complete_step with skipped=true, on the same task. Don't start a second task for the same work.
+4. When done, finish_task (outcome "cancelled" if stopped early).
+Lost the task_id? get_progress with no id lists running tasks.`;
 
 export interface ServerOptions {
   store: TaskStore;
@@ -32,16 +33,10 @@ function widget(): string {
 export function createServer({ store, dashboardUrl }: ServerOptions): McpServer {
   const server = new McpServer({ name: NAME, version: VERSION }, { instructions: INSTRUCTIONS });
 
-  const taskId = z
-    .string()
-    .optional()
-    .describe("The task_id returned by start_task. Always pass it; it can only be left out when exactly one task is running.");
+  const taskId = z.string().optional().describe("From start_task.");
   const plannedStep = z.union([
     z.string().min(1),
-    z.object({
-      title: z.string().min(1).describe("Short phrase for the step."),
-      size: z.enum(["small", "medium", "large"]).optional().describe("Relative effort: small ≈ quick look or edit, medium ≈ typical step, large ≈ build, test run, big change. A large step counts as 4 small ones."),
-    }),
+    z.object({ title: z.string().min(1), size: z.enum(["small", "medium", "large"]).optional() }),
   ]);
   const stepList = z
     .array(plannedStep)
@@ -51,12 +46,14 @@ export function createServer({ store, dashboardUrl }: ServerOptions): McpServer 
   const ui = { ui: { resourceUri: WIDGET_URI }, "openai/outputTemplate": WIDGET_URI };
   const writes = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false };
 
+  // The model gets one short line. The full snapshot goes in _meta, which apps pass to
+  // their UI (the in-chat card) but not to the model, so it costs no tokens.
   const reply = (task: ReturnType<TaskStore["get"]>, extra?: string) => {
-    const snap = snapshot(task);
-    const lines = [`${snap.title} — ${snap.statusLine}`];
-    if (snap.status === "running" && snap.currentStep) lines.push(`Now: ${snap.currentStep}`);
-    if (extra) lines.push(extra);
-    return { content: [{ type: "text" as const, text: lines.join("\n") }], structuredContent: snap as unknown as Record<string, unknown> };
+    const snap = store.view(task);
+    const parts = [snap.statusLine.replace(/^⏱ /, "")];
+    if (snap.status === "running" && snap.currentStep) parts.push(`next: ${snap.currentStep}`);
+    if (extra) parts.unshift(extra);
+    return { content: [{ type: "text" as const, text: parts.join(" · ") }], _meta: { [SNAPSHOT_META]: snap } };
   };
 
   const fail = (err: unknown) => ({
@@ -73,12 +70,11 @@ export function createServer({ store, dashboardUrl }: ServerOptions): McpServer 
     "start_task",
     {
       title: "Start a task timer",
-      description:
-        "Call before starting multi-step work. Records the planned steps and starts the clock so the user can see elapsed time, steps done, and estimated time left. Returns a task_id.",
+      description: "Start the ETA clock for multi-step work. Returns task_id.",
       inputSchema: z.object({
-        title: z.string().min(1).describe("Short name for the whole task, e.g. 'Refactor login screen'."),
-        steps: stepList.describe("Planned steps in order. Give each a size (small, medium, large) so the estimate accounts for slow steps like builds and test runs; plain strings count as medium."),
-        estimated_minutes: z.number().positive().max(24 * 60).optional().describe("Your rough guess for the whole task, used until the first step finishes."),
+        title: z.string().min(1),
+        steps: stepList.describe("In order. String or {title, size}."),
+        estimated_minutes: z.number().positive().max(24 * 60).optional().describe("Optional rough total."),
       }),
       annotations: writes,
       _meta: ui,
@@ -87,8 +83,8 @@ export function createServer({ store, dashboardUrl }: ServerOptions): McpServer 
       try {
         const { task, reused } = store.create(title, steps, estimated_minutes, server.server.getClientVersion()?.name);
         const base = dashboardUrl?.();
-        const lead = reused ? "This task was already started, so it continues (no duplicate created).\n" : "";
-        return reply(task, `${lead}task_id: ${task.id} (pass this in every later call)${base ? `\nLive countdown: ${base}/t/${task.id}` : ""}`);
+        const lead = `${reused ? "already started, continuing · " : ""}task_id: ${task.id}${base ? ` · live: ${base}/t/${task.id}` : ""}`;
+        return reply(task, lead);
       } catch (e) {
         return fail(e);
       }
@@ -99,12 +95,12 @@ export function createServer({ store, dashboardUrl }: ServerOptions): McpServer 
     "complete_step",
     {
       title: "Mark a step finished",
-      description: "Call right after finishing a step. Marks the next pending step done (or a specific one) and returns the updated estimate.",
+      description: "Mark the next step (or a given step) done.",
       inputSchema: z.object({
         task_id: taskId,
-        step: z.number().int().positive().optional().describe("1-based step number. Leave out for the next pending step."),
-        note: z.string().optional().describe("Optional short result, e.g. '12 tests passing'."),
-        skipped: z.boolean().optional().describe("True if the step turned out to be unnecessary."),
+        step: z.number().int().positive().optional().describe("1-based; default next."),
+        note: z.string().optional(),
+        skipped: z.boolean().optional(),
       }),
       annotations: writes,
     },
@@ -121,8 +117,8 @@ export function createServer({ store, dashboardUrl }: ServerOptions): McpServer 
     "add_steps",
     {
       title: "Add steps to a task",
-      description: "Call when the work turns out bigger than planned. Appends steps to the end of the plan; the estimate grows to match.",
-      inputSchema: z.object({ task_id: taskId, steps: stepList.describe("Steps to append, as titles or {title, size}.") }),
+      description: "Append steps when the plan grows.",
+      inputSchema: z.object({ task_id: taskId, steps: stepList }),
       annotations: writes,
     },
     async ({ task_id, steps }) => {
@@ -139,7 +135,7 @@ export function createServer({ store, dashboardUrl }: ServerOptions): McpServer 
     "get_progress",
     {
       title: "Show task progress",
-      description: "Returns elapsed time, steps done out of total, and estimated time left for a task. Use when the user asks how long is left.",
+      description: "Elapsed, steps done and time left. No id: lists running tasks.",
       inputSchema: z.object({ task_id: taskId }),
       annotations: { readOnlyHint: true, openWorldHint: false },
       _meta: ui,
@@ -147,14 +143,11 @@ export function createServer({ store, dashboardUrl }: ServerOptions): McpServer 
     async ({ task_id }) => {
       try {
         const task = store.get(task_id);
-        const snap = store.view(task);
-        const lines = [`${snap.title} — ${snap.statusLine}`];
-        if (snap.status === "running" && snap.currentStep) lines.push(`Now: ${snap.currentStep}`);
-        return { content: [{ type: "text" as const, text: lines.join("\n") }], structuredContent: snap as unknown as Record<string, unknown> };
+        return reply(task, task.title);
       } catch (e) {
         if (e instanceof AmbiguousTaskError) {
-          const lines = e.candidates.map((t) => `• ${t.id} — ${t.title}: ${snapshot(t).statusLine}`);
-          return { content: [{ type: "text" as const, text: `${e.candidates.length} tasks are running:\n${lines.join("\n")}\nPass task_id to see one.` }] };
+          const lines = e.candidates.map((t) => `${t.id}: ${t.title} (${store.view(t).statusLine.replace(/^⏱ /, "")})`);
+          return { content: [{ type: "text" as const, text: `Running:\n${lines.join("\n")}` }] };
         }
         return fail(e);
       }
@@ -165,11 +158,8 @@ export function createServer({ store, dashboardUrl }: ServerOptions): McpServer 
     "finish_task",
     {
       title: "Finish a task",
-      description: "Call when the whole task is complete (or stopped early). Stops the clock and marks any remaining steps.",
-      inputSchema: z.object({
-        task_id: taskId,
-        outcome: z.enum(["done", "cancelled"]).default("done").describe("'done' when finished, 'cancelled' if you stopped early."),
-      }),
+      description: "Stop the clock when the work is done or abandoned.",
+      inputSchema: z.object({ task_id: taskId, outcome: z.enum(["done", "cancelled"]).default("done") }),
       annotations: writes,
     },
     async ({ task_id, outcome }) => {

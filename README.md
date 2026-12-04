@@ -52,7 +52,9 @@ The AI calls these tools while it works:
 ]}
 ```
 
-Steps given as plain text count as medium, so plans without sizes work as before. If the AI gave a rough guess up front, that guess is used until the first step finishes and then fades out as real timings come in. If a step runs long, the view shows how far over the estimate it is. The progress bar fills by work done, not step count.
+Steps given as plain text count as medium, so plans without sizes work as before.
+
+**It learns from past runs, per project.** Every finished step's time is saved on your computer under the folder the AI app was started in. Next time, the estimate starts from how fast work usually goes in that project instead of "Estimating…", and a step done at least twice before ("Build and run tests") uses its usual time. As real steps finish, the current run takes over. Apps that don't start in a project folder (like Claude Desktop) share one general history. If the AI gave a rough guess up front, it's only used when there's no history yet. If a step runs long, the view shows how far over the estimate it is. The progress bar fills by work done, not step count.
 
 It's an estimate, not a promise: it's rough after the first step, gets better as more steps finish, and depends on the AI sizing steps honestly.
 
@@ -222,9 +224,9 @@ The AI decides when to use tools, and some apps don't pass task-eta's built-in i
 
 ## Privacy and cost
 
-- **Local mode** saves task titles, step names and notes as JSON files in `~/.task-eta/tasks` on your computer, and serves the dashboard only to your own machine. Nothing is sent anywhere else. Tasks older than 24 hours are deleted.
+- **Local mode** saves task titles, step names and notes as JSON files in `~/.task-eta/tasks` on your computer, and serves the dashboard only to your own machine. Nothing is sent anywhere else. Tasks older than 24 hours are deleted. Step titles and times (not notes) are also kept in `~/.task-eta/tasks/.history.json`, the last 300 per project, to learn how long work takes. Delete that file to reset the learning.
 - **Remote mode** keeps tasks in the server's memory only; see the note above about links.
-- **Cost:** each tool call uses a small number of tokens, a few per step.
+- **Cost:** about 680 tokens of tool definitions per request while task-eta is installed, and about 25–40 tokens per tool call. A typical 8-step task uses roughly 260 tokens of replies. The full task data for the in-chat card is sent in `_meta`, which apps give to their UI, not to the model.
 
 ## Uninstall
 

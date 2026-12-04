@@ -12,6 +12,8 @@ import { snapshot, TIMING } from "../dist/store.js";
 
 const entry = new URL("../dist/index.js", import.meta.url).pathname;
 const text = (r) => r.content.map((b) => b.text).join("\n");
+// The full task snapshot rides in _meta (for app UIs), not in what the model reads.
+const snap = (r) => r._meta?.["task-eta/snapshot"];
 async function connect(dir) {
   const c = new Client({ name: "claude-ai", version: "1" });
   const t = new StdioClientTransport({ command: process.execPath, args: [entry, "--no-dashboard"], env: { ...process.env, TASK_ETA_DIR: dir } });
@@ -30,10 +32,10 @@ test("one server, two chats: no id never ticks the wrong task", async () => {
     const r = await call("complete_step", {});
     assert.ok(r.isError, "refuses to guess");
     assert.match(text(r), /2 tasks are running/);
-    assert.match(text(r), new RegExp(a.structuredContent.id));
-    assert.match(text(r), new RegExp(b.structuredContent.id));
-    assert.equal(onDisk(dir, a.structuredContent.id).steps.filter((s) => s.status === "done").length, 0);
-    assert.equal(onDisk(dir, b.structuredContent.id).steps.filter((s) => s.status === "done").length, 0);
+    assert.match(text(r), new RegExp(snap(a).id));
+    assert.match(text(r), new RegExp(snap(b).id));
+    assert.equal(onDisk(dir, snap(a).id).steps.filter((s) => s.status === "done").length, 0);
+    assert.equal(onDisk(dir, snap(b).id).steps.filter((s) => s.status === "done").length, 0);
 
     // A new model that lost the id can list what's running…
     const list = await call("get_progress", {});
@@ -41,8 +43,8 @@ test("one server, two chats: no id never ticks the wrong task", async () => {
     assert.match(text(list), /Chat A: refactor/);
     assert.match(text(list), /Chat B: tests/);
     // …and continue the right one by id.
-    const ok = await call("complete_step", { task_id: a.structuredContent.id });
-    assert.equal(ok.structuredContent.title, "Chat A: refactor");
+    const ok = await call("complete_step", { task_id: snap(a).id });
+    assert.equal(snap(ok).title, "Chat A: refactor");
   } finally {
     await c.close();
   }
@@ -54,7 +56,7 @@ test("a single running task still works without an id", async () => {
   try {
     await call("start_task", { title: "Solo", steps: ["x", "y"] });
     const r = await call("complete_step", {});
-    assert.equal(r.structuredContent.done, 1);
+    assert.equal(snap(r).done, 1);
   } finally {
     await c.close();
   }
@@ -66,10 +68,10 @@ test("repeating start_task with the same plan continues the same task", async ()
   try {
     const first = await call("start_task", { title: "Audit", steps: ["x", "y"] });
     const again = await call("start_task", { title: "audit ", steps: ["X", "y"] });
-    assert.equal(again.structuredContent.id, first.structuredContent.id);
+    assert.equal(snap(again).id, snap(first).id);
     assert.match(text(again), /already started/);
     const other = await call("start_task", { title: "Audit", steps: ["x", "y", "z"] });
-    assert.notEqual(other.structuredContent.id, first.structuredContent.id, "a different plan is a new task");
+    assert.notEqual(snap(other).id, snap(first).id, "a different plan is a new task");
   } finally {
     await c.close();
   }
@@ -79,11 +81,11 @@ test("app closed mid-task: shown as interrupted, and the AI can still continue i
   const dir = mkdtempSync(join(tmpdir(), "eta-"));
   const first = await connect(dir);
   const s = await first.call("start_task", { title: "Stopped by user", steps: ["s1", "s2", "s3"] });
-  await first.call("complete_step", { task_id: s.structuredContent.id });
+  await first.call("complete_step", { task_id: snap(s).id });
   await first.c.close(); // the server process exits
   await new Promise((r) => setTimeout(r, 200));
 
-  const stored = onDisk(dir, s.structuredContent.id);
+  const stored = onDisk(dir, snap(s).id);
   assert.equal(stored.status, "running", "nothing is overwritten");
   const shown = snapshot(stored);
   assert.equal(shown.status, "interrupted");
@@ -93,10 +95,10 @@ test("app closed mid-task: shown as interrupted, and the AI can still continue i
   // After a restart (or in another session) the AI picks it up by id.
   const second = await connect(dir);
   try {
-    const r = await second.call("complete_step", { task_id: s.structuredContent.id });
+    const r = await second.call("complete_step", { task_id: snap(s).id });
     assert.ok(!r.isError, text(r));
-    assert.equal(r.structuredContent.status, "running");
-    assert.equal(r.structuredContent.done, 2);
+    assert.equal(snap(r).status, "running");
+    assert.equal(snap(r).done, 2);
   } finally {
     await second.c.close();
   }
@@ -224,7 +226,7 @@ test("closing a task on the dashboard sticks, even though the AI's server has it
   const dash = await startDashboard(dir);
   try {
     const s = await ai.call("start_task", { title: "Leftover", steps: ["a", "b"] });
-    const id = s.structuredContent.id;
+    const id = snap(s).id;
 
     const blocked = await fetch(`http://127.0.0.1:${dash.port}/api/tasks/${id}/close?outcome=done`, { method: "POST" });
     assert.equal(blocked.status, 403, "needs the dashboard's header, so other sites can't trigger it");
@@ -235,7 +237,7 @@ test("closing a task on the dashboard sticks, even though the AI's server has it
 
     // The AI's server sees it too and can't revive it with a stale copy.
     const g = await ai.call("get_progress", { task_id: id });
-    assert.equal(g.structuredContent.status, "cancelled");
+    assert.equal(snap(g).status, "cancelled");
     const late = await ai.call("complete_step", { task_id: id });
     assert.ok(late.isError);
     assert.equal(onDisk(dir, id).status, "cancelled");

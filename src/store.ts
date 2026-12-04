@@ -1,9 +1,9 @@
 import { randomBytes } from "node:crypto";
-import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync, renameSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync, renameSync } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
 
-import { SIZE_WEIGHT, statusLine, type StepSize, type Snapshot, type Step, type StepStatus, type Task, type TaskStatus } from "./format.js";
+import { SIZE_WEIGHT, statusLine, stepKey, type HistoryStats, type StepSize, type Snapshot, type Step, type StepStatus, type Task, type TaskStatus } from "./format.js";
 export * from "./format.js";
 
 /** A planned step: a plain title, or a title with a size. */
@@ -48,8 +48,8 @@ export function processAlive(pid: number): boolean {
 export class AmbiguousTaskError extends Error {
   constructor(readonly candidates: Task[]) {
     super(
-      `${candidates.length} tasks are running, so pass task_id to say which one:\n` +
-        candidates.map((t) => `• ${t.id} — ${t.title} (${t.steps.filter((x) => x.status !== "pending").length}/${t.steps.length} steps)`).join("\n"),
+      `${candidates.length} tasks are running; pass task_id:\n` +
+        candidates.map((t) => `${t.id}: ${t.title}`).join("\n"),
     );
   }
 }
@@ -71,7 +71,7 @@ export function snapshot(
   task: Task,
   now = Date.now(),
   alive: (pid: number) => boolean = processAlive,
-  extra: { replaced?: boolean } = {},
+  extra: { replaced?: boolean; history?: HistoryStats } = {},
 ): Snapshot {
   const total = task.steps.length;
   const finishedSteps = task.steps.filter((s) => s.status !== "pending");
@@ -92,18 +92,43 @@ export function snapshot(
   // The agent's guess counts as one typical step's worth of evidence and fades as real steps finish.
   const priorUnits = total > 0 ? totalUnits / Math.max(1, task.steps.filter((s) => s.status !== "skipped" && s.status !== "unreached").length) : 2;
 
+  // Past runs in this project are a better starting point than a guess; both fade as real steps finish.
+  const histPerUnit = extra.history?.perUnitMs ?? null;
+  const priorPerUnit = histPerUnit ?? guessPerUnit;
+  const priorWeight = histPerUnit !== null ? priorUnits * 2 : priorUnits;
   let perUnit: number | null = null;
   let basis: Snapshot["basis"] = "none";
-  if (measuredPerUnit !== null && guessPerUnit !== null) {
-    perUnit = (guessPerUnit * priorUnits + measuredPerUnit * doneUnits) / (priorUnits + doneUnits);
+  if (measuredPerUnit !== null && priorPerUnit !== null) {
+    perUnit = (priorPerUnit * priorWeight + measuredPerUnit * doneUnits) / (priorWeight + doneUnits);
     basis = "measured";
   } else if (measuredPerUnit !== null) {
     perUnit = measuredPerUnit;
     basis = "measured";
+  } else if (histPerUnit !== null) {
+    perUnit = histPerUnit;
+    basis = "history";
   } else if (guessPerUnit !== null) {
     perUnit = guessPerUnit;
     basis = "guess";
   }
+
+  // A step done before in this project ("Build and run tests") uses its usual time.
+  const known = (st: Step) => extra.history?.stepMs?.[stepKey(st.title)];
+  let expectedLeft: number | null = 0;
+  let usedHistory = false;
+  for (const st of task.steps) {
+    if (st.status !== "pending") continue;
+    const k = known(st);
+    if (k !== undefined) {
+      expectedLeft += k;
+      usedHistory = true;
+    } else if (perUnit !== null) expectedLeft += perUnit * w(st);
+    else {
+      expectedLeft = null;
+      break;
+    }
+  }
+  if (basis === "none" && usedHistory && expectedLeft !== null) basis = "history";
   const avgStepMs = perUnit !== null ? perUnit * SIZE_WEIGHT.medium : null;
 
   const left = total - resolved;
@@ -135,8 +160,8 @@ export function snapshot(
   } else if (left === 0) {
     etaAt = lastAt;
     remainingMs = 0;
-  } else if (avgStepMs !== null) {
-    etaAt = Math.round(lastAt + perUnit! * leftUnits);
+  } else if (expectedLeft !== null) {
+    etaAt = Math.round(lastAt + expectedLeft);
     remainingMs = etaAt - now;
   }
 
@@ -172,7 +197,7 @@ export function snapshot(
   let stalled = false;
   if (status === "running" && left > 0) {
     const cur = task.steps[currentIdx];
-    const expected = perUnit !== null && cur ? perUnit * w(cur) : null;
+    const expected = cur ? known(cur) ?? (perUnit !== null ? perUnit * w(cur) : null) : null;
     const limit = expected === null ? TIMING.firstStepStallMs : Math.max(TIMING.minStallMs, TIMING.stallFactor * expected);
     stalled = idleMs > limit;
   }
@@ -222,11 +247,89 @@ export function snapshot(
  * <dir>/<id>.json so a dashboard served by another process (another Codex or
  * Claude session on the same computer) can show it too.
  */
+interface HistoryEntry {
+  /** stepKey of the title */
+  k: string;
+  /** size units (small 1, medium 2, large 4) */
+  u: number;
+  ms: number;
+  at: number;
+}
+type HistoryData = { v: 1; projects: Record<string, HistoryEntry[]> };
+
+const median = (xs: number[]) => {
+  const s = [...xs].sort((a, b) => a - b);
+  return s.length ? (s.length % 2 ? s[(s.length - 1) / 2] : (s[s.length / 2 - 1] + s[s.length / 2]) / 2) : NaN;
+};
+
+/**
+ * How long finished steps took, per project, kept on this computer only. Medians
+ * keep one slow step (a long approval wait) from skewing the estimate.
+ */
+export class History {
+  static readonly PER_PROJECT = 300;
+  static readonly ALL = "*";
+  private cache?: { mtime: number; data: HistoryData };
+
+  constructor(private file: string) {}
+
+  private load(): HistoryData {
+    try {
+      const mtime = statSync(this.file).mtimeMs;
+      if (this.cache?.mtime === mtime) return this.cache.data;
+      const data = JSON.parse(readFileSync(this.file, "utf8")) as HistoryData;
+      if (data?.v !== 1 || typeof data.projects !== "object") throw new Error("bad history");
+      this.cache = { mtime, data };
+      return data;
+    } catch {
+      return { v: 1, projects: {} };
+    }
+  }
+
+  record(project: string | undefined, title: string, units: number, ms: number) {
+    // Ignore blips and anything that looks like the computer was left alone.
+    if (ms < 1000 || ms > 3 * 60 * 60 * 1000) return;
+    const data = this.load();
+    const entry: HistoryEntry = { k: stepKey(title), u: units, ms: Math.round(ms), at: Date.now() };
+    for (const key of project ? [project, History.ALL] : [History.ALL]) {
+      const list = (data.projects[key] ??= []);
+      list.push(entry);
+      if (list.length > History.PER_PROJECT) list.splice(0, list.length - History.PER_PROJECT);
+    }
+    try {
+      const tmp = `${this.file}.${process.pid}.tmp`;
+      writeFileSync(tmp, JSON.stringify(data));
+      renameSync(tmp, this.file);
+      this.cache = undefined;
+    } catch {
+      // History is a nice-to-have; never fail a tool call over it.
+    }
+  }
+
+  stats(project?: string): HistoryStats {
+    const data = this.load();
+    const mine = project ? data.projects[project] ?? [] : [];
+    const all = data.projects[History.ALL] ?? [];
+    const rates = (xs: HistoryEntry[]) => xs.map((e) => e.ms / e.u);
+    let perUnitMs: number | undefined;
+    if (mine.length >= 3) perUnitMs = median(rates(mine.slice(-60)));
+    else if (all.length >= 5) perUnitMs = median(rates(all.slice(-100)));
+    // Per-step times only from this project: "Build and run tests" differs a lot between repos.
+    const byKey = new Map<string, number[]>();
+    for (const e of (project ? mine : all).slice(-200)) byKey.set(e.k, [...(byKey.get(e.k) ?? []), e.ms]);
+    const stepMs: Record<string, number> = {};
+    for (const [k, ms] of byKey) if (ms.length >= 2) stepMs[k] = Math.round(median(ms.slice(-10)));
+    return { perUnitMs, stepMs };
+  }
+}
+
 export interface StoreOptions {
   /** Also save tasks here so one dashboard can show every session on this computer. */
   dir?: string;
   /** Never guess which task a call means (remote mode, where many people share one server). */
   requireId?: boolean;
+  /** Folder the AI app runs in; step times are learned per project. */
+  project?: string;
 }
 
 export class TaskStore {
@@ -235,11 +338,17 @@ export class TaskStore {
   private lastId: string | null = null;
   private dir?: string;
   private requireId: boolean;
+  private project?: string;
+  readonly history?: History;
 
   constructor(opts: StoreOptions = {}) {
     this.dir = opts.dir;
     this.requireId = !!opts.requireId;
-    if (this.dir) mkdirSync(this.dir, { recursive: true });
+    this.project = opts.project;
+    if (this.dir) {
+      mkdirSync(this.dir, { recursive: true });
+      this.history = new History(join(this.dir, ".history.json"));
+    }
   }
 
   private isLive(t: Task, now = Date.now(), all?: Task[]) {
@@ -257,7 +366,7 @@ export class TaskStore {
     if (t.status === "running" && !resolved && now - t.updatedAt > TIMING.replacedAfterMs) {
       replaced = all.some((u) => u.id !== t.id && u.source === t.source && u.ownerPid === t.ownerPid && u.startedAt > t.updatedAt);
     }
-    return snapshot(t, now, processAlive, { replaced });
+    return snapshot(t, now, processAlive, { replaced, history: this.history?.stats(t.project) });
   }
 
   /**
@@ -306,6 +415,7 @@ export class TaskStore {
       updatedAt: now,
       guessMinutes: guessMinutes && guessMinutes > 0 ? guessMinutes : undefined,
       source: source ? clip(source) : undefined,
+      project: this.project,
       ownerPid: this.dir ? process.pid : undefined,
       steps: planned,
     };
@@ -361,6 +471,11 @@ export class TaskStore {
     if (step.status !== "pending") throw new Error(`Step ${idx + 1} ("${step.title}") is already ${step.status}.`);
     step.status = opts.skip ? "skipped" : "done";
     step.completedAt = Date.now();
+    if (!opts.skip && this.history) {
+      // This step ran from the previous finish (or the task start) until now.
+      const prev = task.steps.reduce((t, s) => (s !== step && s.status !== "pending" && s.completedAt ? Math.max(t, s.completedAt) : t), task.startedAt);
+      this.history.record(task.project, step.title, SIZE_WEIGHT[step.size ?? "medium"], step.completedAt - prev);
+    }
     if (opts.note) step.note = clip(opts.note);
     this.touch(task);
     return task;

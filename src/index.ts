@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { createServer as createHttpServer, type Server } from "node:http";
 import { parseArgs } from "node:util";
+import { homedir } from "node:os";
 import { createMcpHandler } from "@modelcontextprotocol/server";
 import { serveStdio } from "@modelcontextprotocol/server/stdio";
 import { hostHeaderValidation, localhostHostValidation, toNodeHandler } from "@modelcontextprotocol/node";
@@ -108,7 +109,10 @@ if (positionals[0] === "dashboard") {
 } else {
   // Local mode: the client launches us and talks over stdin/stdout.
   // Tasks are also written to ~/.task-eta/tasks so one dashboard shows every session on this computer.
-  const store = new TaskStore({ dir: TaskStore.defaultDir() });
+  // The app starts us in its working folder (Claude Code, Codex): that's the project.
+  const cwd = process.cwd();
+  const project = cwd === "/" || cwd === homedir() ? undefined : cwd;
+  const store = new TaskStore({ dir: TaskStore.defaultDir(), project });
   const port = Number(values.port ?? process.env.TASK_ETA_PORT ?? 4545);
   const host = values.host!;
   const dashboardEnabled = !values["no-dashboard"] && process.env.TASK_ETA_DASHBOARD !== "0";

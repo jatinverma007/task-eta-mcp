@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.3.0
+- **Learns from past runs, per project.** Finished step times are kept locally (`~/.task-eta/tasks/.history.json`, last 300 per project). New tasks start with an estimate based on how fast work usually goes in that project ("from past runs"), and steps seen at least twice before use their usual time. The current run takes over as steps finish.
+- **About 90% fewer tokens.** Replies to the model are one short line (≈26 tokens per step instead of ≈290); the full task snapshot moves to `_meta` for the in-chat card. Tool descriptions and instructions are half the size (≈680 tokens instead of ≈1,350). The AI is no longer asked to repeat the status line.
+- `structuredContent` is no longer returned; UIs read `_meta["task-eta/snapshot"]`.
+
 ## 1.2.3
 - **Security:** remote mode (`--http`) never lists all tasks or allows clearing them. Behind a tunnel that makes requests look local, 1.2.2 could list every task to anyone with the tunnel address.
 - Dashboard: **Mark done** and **Stop** on running cards, to close tasks the AI left open. Closing or clearing is picked up by the AI's own server, so a stale copy can't bring a task back.

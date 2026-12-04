@@ -29,6 +29,8 @@ export interface Task {
   guessMinutes?: number;
   /** Name of the app that started the task, e.g. "claude-ai" or "codex-mcp-client". */
   source?: string;
+  /** Folder the AI app was started in (local mode), so timings are learned per project. */
+  project?: string;
   /** Process that owns the task (local mode), to notice when its app has closed. */
   ownerPid?: number;
   steps: Step[];
@@ -71,7 +73,7 @@ export interface Snapshot {
   /** etaAt - now. Negative means the current step is running over the estimate. */
   remainingMs: number | null;
   /** "measured" once a step has finished, "guess" when only the agent's estimate exists. */
-  basis: "measured" | "guess" | "none";
+  basis: "measured" | "history" | "guess" | "none";
   /** Running, but no update for much longer than the current step should take. */
   stalled: boolean;
   /** Time since the AI last reported anything. */
@@ -105,7 +107,8 @@ export function remainingText(s: RemainingInput): string {
   if (s.remainingMs === null) return "estimating after the first step";
   if (s.remainingMs < 0) return `running ${formatDuration(-s.remainingMs)} over estimate`;
   const range = s.rangeLowMs != null && s.rangeHighMs != null ? ` (likely ${formatDuration(s.rangeLowMs)}–${formatDuration(s.rangeHighMs)})` : "";
-  return `~${formatDuration(s.remainingMs)} left${range}${s.basis === "guess" ? " (initial guess)" : ""}`;
+  const why = s.basis === "guess" ? " (initial guess)" : s.basis === "history" ? " (from past runs)" : "";
+  return `~${formatDuration(s.remainingMs)} left${range}${why}`;
 }
 
 export function statusLine(s: Snapshot): string {
@@ -126,4 +129,15 @@ export function sourceLabel(source?: string): string | undefined {
   if (n.includes("cursor")) return "Cursor";
   if (n.includes("visual studio code") || n.includes("vscode")) return "VS Code";
   return source.slice(0, 40);
+}
+
+/** Key used to match a step with the same step in past runs. */
+export function stepKey(title: string): string {
+  return title.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+}
+
+/** What past runs say about speed: per size unit, and per step title (both medians, in ms). */
+export interface HistoryStats {
+  perUnitMs?: number;
+  stepMs?: Record<string, number>;
 }
