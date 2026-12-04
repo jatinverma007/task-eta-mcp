@@ -1,0 +1,124 @@
+// Browser dashboard for clients that only show text (Codex CLI, Claude Code, Cursor…).
+// Running tasks sit on top as live cards; finished ones collapse into rows below.
+import type { Snapshot } from "../src/format.js";
+import { STYLES, TaskView } from "./render.js";
+
+const POLL_MS = 2000;
+const style = document.createElement("style");
+style.textContent =
+  STYLES +
+  `body { background: var(--surface); min-height: 100vh; }
+   main { max-width: 680px; margin: 0 auto; padding: 28px 16px 56px; }
+   .top { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 18px; }
+   .top h1 { font-size: 17px; font-weight: 650; margin: 0; }
+   .top .count { color: var(--muted); font-size: 13px; }
+   section.group + section.group { margin-top: 28px; }
+   .group-head { display: flex; align-items: center; justify-content: space-between; margin: 0 2px 10px; }
+   .group-head h2 { font-size: 12px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: .06em; margin: 0; }
+   .group-body { display: grid; gap: 12px; }
+   .group-body.rows { gap: 0; background: var(--bg); border: 1px solid var(--line); border-radius: 14px; padding: 4px; }
+   .group-body.rows .task { border: 0; background: transparent; }
+   .group-body.rows .task + .task { border-top: 1px solid var(--line); border-radius: 0; }
+   .linkish { background: none; border: 0; color: var(--muted); font: inherit; font-size: 12.5px; cursor: pointer; padding: 2px 6px; border-radius: 6px; }
+   .linkish:hover { color: var(--fg); background: var(--track); }
+   .linkish:focus-visible { outline: 2px solid var(--accent); }
+   .note { color: var(--muted); font-size: 13px; padding: 14px 16px; border: 1px dashed var(--line); border-radius: 14px; }
+   code { font: 12.5px ui-monospace, SFMono-Regular, Menlo, monospace; background: var(--track); padding: 1px 5px; border-radius: 5px; }`;
+document.head.append(style);
+
+const single = location.pathname.match(/^\/t\/([A-Za-z0-9_-]+)/)?.[1];
+const main = document.createElement("main");
+main.innerHTML = `
+  <div class="top"><h1>${single ? "Task progress" : "Task ETA"}</h1><span class="count" aria-live="polite"></span></div>
+  <section class="group" id="running"><div class="group-head"><h2>Running</h2></div><div class="group-body"></div></section>
+  <section class="group" id="earlier"><div class="group-head"><h2>Earlier</h2>${single ? "" : `<button class="linkish" id="clear" type="button">Clear finished</button>`}</div><div class="group-body rows"></div></section>`;
+document.body.append(main);
+
+const runningBody = main.querySelector("#running .group-body") as HTMLElement;
+const earlierBody = main.querySelector("#earlier .group-body") as HTMLElement;
+const earlierSection = main.querySelector("#earlier") as HTMLElement;
+const count = main.querySelector(".count") as HTMLElement;
+const views = new Map<string, TaskView>();
+
+function viewFor(s: Snapshot): TaskView {
+  let v = views.get(s.id);
+  // A task that just finished moves from a card to a row, so it gets a fresh element.
+  if (v && v.status === "running" && s.status !== "running") v = undefined;
+  if (v) v.update(s);
+  else {
+    v = new TaskView(s, { collapsible: true });
+    views.set(s.id, v);
+  }
+  return v;
+}
+
+async function refresh() {
+  try {
+    const res = await fetch(single ? `/api/tasks/${single}` : "/api/tasks", { cache: "no-store" });
+    if (!res.ok) throw new Error(String(res.status));
+    const data = (await res.json()) as Snapshot | Snapshot[];
+    const snaps = Array.isArray(data) ? data : [data];
+    const running = snaps.filter((s) => s.status === "running");
+    const earlier = snaps.filter((s) => s.status !== "running").sort((a, b) => (b.finishedAt ?? 0) - (a.finishedAt ?? 0));
+
+    for (const id of [...views.keys()]) if (!snaps.some((s) => s.id === id)) views.delete(id);
+    runningBody.replaceChildren(...running.map((s) => viewFor(s).el));
+    earlierBody.replaceChildren(...earlier.map((s) => viewFor(s).el));
+
+    if (!running.length) {
+      runningBody.innerHTML = snaps.length
+        ? `<div class="note">Nothing running right now.</div>`
+        : `<div class="note">No tasks yet. Ask your AI to <code>use task-eta</code> on a task with a few steps, and it will appear here.</div>`;
+    }
+    earlierSection.hidden = earlier.length === 0;
+    count.textContent = running.length ? `${running.length} running` : "";
+    updateTabAndIcon(running[0]);
+  } catch {
+    runningBody.innerHTML = `<div class="note">${single ? "Task not found." : "Can't reach the task server. Is an AI session with task-eta open, or <code>npx task-eta-mcp dashboard</code> running?"}</div>`;
+    earlierSection.hidden = true;
+    updateTabAndIcon(undefined);
+  }
+}
+
+// Tab title and favicon show the first running task, so progress is visible from any tab.
+let lastIcon = "";
+function updateTabAndIcon(s: Snapshot | undefined) {
+  document.title = s ? s.statusLine.replace(/^⏱ /, "") : "Task ETA";
+  const frac = s ? s.workDone : 0;
+  const key = s ? `run:${frac.toFixed(3)}` : "idle";
+  if (key === lastIcon) return;
+  lastIcon = key;
+  const c = document.createElement("canvas");
+  c.width = c.height = 64;
+  const g = c.getContext("2d")!;
+  g.lineWidth = 9;
+  g.lineCap = "round";
+  g.strokeStyle = "#8a8f98";
+  g.globalAlpha = 0.35;
+  g.beginPath();
+  g.arc(32, 32, 24, 0, Math.PI * 2);
+  g.stroke();
+  g.globalAlpha = 1;
+  if (s) {
+    g.strokeStyle = "#2f6fed";
+    g.beginPath();
+    g.arc(32, 32, 24, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * Math.max(frac, 0.04));
+    g.stroke();
+  }
+  let link = document.querySelector<HTMLLinkElement>("link[rel=icon]");
+  if (!link) {
+    link = document.createElement("link");
+    link.rel = "icon";
+    document.head.append(link);
+  }
+  link.href = c.toDataURL("image/png");
+}
+
+main.querySelector("#clear")?.addEventListener("click", async () => {
+  await fetch("/api/clear", { method: "POST", headers: { "x-task-eta": "1" } }).catch(() => {});
+  refresh();
+});
+
+refresh();
+setInterval(refresh, POLL_MS);
+setInterval(() => views.forEach((v) => v.tick()), 1000);

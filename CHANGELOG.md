@@ -1,0 +1,34 @@
+# Changelog
+
+## 1.2.1
+- Repository, homepage and issue links on npm. No code changes.
+
+## 1.2.0
+- Calls without `task_id` are refused when more than one task is running, listing the running tasks. Fixes steps being ticked on the wrong task when one server serves several chats (Claude Desktop). Remote mode always requires `task_id`.
+- `get_progress` with no id lists running tasks, so a new model can pick up the right one.
+- Starting the same plan again within 10 minutes continues the existing task instead of creating a duplicate.
+- **No updates** state when the AI goes quiet far longer than the step should take; **Interrupted** after 2 hours idle or when the app that owns the task closes. Neither overwrites the task, so it can still be continued by id.
+- Tasks with every step done are shown as done after 2 minutes if `finish_task` was never called.
+- A likely range ("likely 3m–12m") when step times vary a lot.
+- Blank steps are rejected.
+- The in-chat card checks quiet tasks every 30 s instead of every 4 s.
+
+## 1.1.0
+- Step sizes: steps can be `{ "title": "...", "size": "small" | "medium" | "large" }`. A large step counts as 4 small ones, so slow steps like builds and test runs no longer make the estimate too low.
+- The progress bar and tab icon fill by work done, not step count.
+- Size tags on steps in the dashboard and in-chat card.
+- Plain-text steps still work and count as medium.
+
+## 1.0.1
+- New dashboard layout: running tasks on top as live cards, finished tasks as compact rows you can expand.
+- Time taken for each step, and a live "so far" timer on the current step.
+- Shows which app started a task (Claude, Claude Code, Codex…) and when.
+- Progress bar counts only finished steps; skipped steps show as a faint segment.
+- Stopping a task marks untouched steps "not reached" instead of "skipped".
+- "all steps done" instead of "running 0s over estimate" before finish_task is called.
+- `task-eta-mcp dashboard` runs the dashboard on its own.
+- "Clear finished" button; progress ring in the browser tab icon.
+- Step status uses icons as well as colour; screen readers hear step changes.
+
+## 1.0.0
+- First release.

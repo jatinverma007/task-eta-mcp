@@ -1,0 +1,134 @@
+#!/usr/bin/env node
+import { createServer as createHttpServer, type Server } from "node:http";
+import { parseArgs } from "node:util";
+import { createMcpHandler } from "@modelcontextprotocol/server";
+import { serveStdio } from "@modelcontextprotocol/server/stdio";
+import { localhostHostValidation, toNodeHandler } from "@modelcontextprotocol/node";
+import { createServer, NAME, VERSION } from "./server.js";
+import { TaskStore } from "./store.js";
+import { handleDashboard } from "./web.js";
+
+const HELP = `${NAME} ${VERSION} — an MCP server that shows how long an AI task will take.
+
+Usage:
+  task-eta-mcp dashboard       Only the live dashboard, kept open until you press Ctrl+C
+  task-eta-mcp                 Local mode (stdio), for Codex, Claude Code, Claude Desktop, Cursor…
+                               Also serves a live dashboard at http://127.0.0.1:4545
+  task-eta-mcp --http          Remote mode (Streamable HTTP at /mcp), for ChatGPT and claude.ai
+
+Options:
+  --port <n>         Local mode: dashboard port (default 4545, env TASK_ETA_PORT)
+                     Remote mode: HTTP port (default 3000, env PORT)
+  --host <addr>      Address to listen on (default 127.0.0.1; use 0.0.0.0 when deploying)
+  --no-dashboard     Local mode: don't start the dashboard
+  --public-url <u>   Remote mode: public base URL used in task links (env PUBLIC_URL)
+  -h, --help         Show this help
+`;
+
+const { values, positionals } = parseArgs({
+  allowPositionals: true,
+  options: {
+    http: { type: "boolean", default: false },
+    port: { type: "string" },
+    host: { type: "string", default: "127.0.0.1" },
+    "no-dashboard": { type: "boolean", default: false },
+    "public-url": { type: "string" },
+    help: { type: "boolean", short: "h", default: false },
+  },
+  strict: true,
+});
+
+const log = (msg: string) => process.stderr.write(`[${NAME}] ${msg}\n`);
+const isLoopback = (h: string) => ["127.0.0.1", "localhost", "::1"].includes(h);
+
+if (values.help) {
+  process.stdout.write(HELP);
+  process.exit(0);
+}
+
+if (positionals[0] === "dashboard") {
+  // Standalone dashboard: shows tasks from every Claude, Codex or Cursor session on this computer.
+  const store = new TaskStore({ dir: TaskStore.defaultDir() });
+  const port = Number(values.port ?? process.env.TASK_ETA_PORT ?? 4545);
+  const host = values.host!;
+  const validateHost = isLoopback(host) ? localhostHostValidation() : null;
+  const server = createHttpServer((req, res) => {
+    if (validateHost && !validateHost(req, res)) return;
+    if (!handleDashboard(req, res, store, true)) res.writeHead(404).end("Not found");
+  });
+  server.once("error", (e: NodeJS.ErrnoException) => {
+    if (e.code === "EADDRINUSE") {
+      process.stdout.write(`The dashboard is already running: http://${host}:${port}\n`);
+      process.exit(0);
+    }
+    process.stderr.write(`Could not start the dashboard: ${e.message}\n`);
+    process.exit(1);
+  });
+  server.listen(port, host, () => process.stdout.write(`Task ETA dashboard: http://${host}:${port}\nPress Ctrl+C to stop.\n`));
+} else if (positionals.length) {
+  process.stderr.write(`Unknown command "${positionals[0]}".\n\n${HELP}`);
+  process.exit(1);
+} else if (values.http) {
+  // Remote mode: one HTTP server answers MCP at /mcp and the dashboard pages.
+  // Task ids are random and listing is off, so users only see tasks they hold an id for.
+  const port = Number(values.port ?? process.env.PORT ?? 3000);
+  const host = values.host!;
+  const publicUrl = (values["public-url"] ?? process.env.PUBLIC_URL ?? (isLoopback(host) ? `http://${host}:${port}` : "")).replace(/\/$/, "");
+  const store = new TaskStore({ requireId: true });
+  const listAll = isLoopback(host);
+  const mcp = toNodeHandler(createMcpHandler(() => createServer({ store, dashboardUrl: () => publicUrl || undefined })));
+  const validateHost = isLoopback(host) ? localhostHostValidation() : null;
+
+  createHttpServer(async (req, res) => {
+    if (validateHost && !validateHost(req, res)) return;
+    const path = new URL(req.url ?? "/", "http://x").pathname;
+    if (path === "/mcp" || path === "/mcp/") {
+      try {
+        await mcp(req, res);
+      } catch (e) {
+        log(`request failed: ${(e as Error).message}`);
+        if (!res.headersSent) res.writeHead(500).end();
+      }
+      return;
+    }
+    if (!handleDashboard(req, res, store, listAll)) res.writeHead(404).end("Not found");
+  }).listen(port, host, () => log(`remote mode: MCP endpoint http://${host}:${port}/mcp${publicUrl ? ` (public: ${publicUrl}/mcp)` : ""}`));
+} else {
+  // Local mode: the client launches us and talks over stdin/stdout.
+  // Tasks are also written to ~/.task-eta/tasks so one dashboard shows every session on this computer.
+  const store = new TaskStore({ dir: TaskStore.defaultDir() });
+  const port = Number(values.port ?? process.env.TASK_ETA_PORT ?? 4545);
+  const host = values.host!;
+  const dashboardEnabled = !values["no-dashboard"] && process.env.TASK_ETA_DASHBOARD !== "0";
+  const dashboardUrl = dashboardEnabled ? `http://${host === "0.0.0.0" ? "127.0.0.1" : host}:${port}` : undefined;
+
+  serveStdio(() => createServer({ store, dashboardUrl: () => dashboardUrl }), {
+    onerror: (e) => log(`error: ${e.message}`),
+  });
+
+  if (dashboardEnabled) startDashboard(store, port, host);
+}
+
+/**
+ * Starts the dashboard. If another session already serves it on this port, that
+ * one shows our tasks too (they share the task folder), so we just retry later
+ * in case it goes away.
+ */
+function startDashboard(store: TaskStore, port: number, host: string) {
+  const validateHost = isLoopback(host) ? localhostHostValidation() : null;
+  let server: Server | null = null;
+  const attempt = () => {
+    server = createHttpServer((req, res) => {
+      if (validateHost && !validateHost(req, res)) return;
+      if (!handleDashboard(req, res, store, true)) res.writeHead(404).end("Not found");
+    });
+    server.once("error", (e: NodeJS.ErrnoException) => {
+      server = null;
+      if (e.code === "EADDRINUSE") setTimeout(attempt, 15000).unref();
+      else log(`dashboard unavailable: ${e.message}`);
+    });
+    server.listen(port, host, () => log(`live dashboard: http://${host}:${port}`));
+    server.unref();
+  };
+  attempt();
+}

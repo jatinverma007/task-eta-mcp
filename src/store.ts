@@ -1,0 +1,423 @@
+import { randomBytes } from "node:crypto";
+import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync, renameSync } from "node:fs";
+import { join } from "node:path";
+import { homedir } from "node:os";
+
+import { SIZE_WEIGHT, statusLine, type StepSize, type Snapshot, type Step, type StepStatus, type Task, type TaskStatus } from "./format.js";
+export * from "./format.js";
+
+/** A planned step: a plain title, or a title with a size. */
+export type PlannedStep = string | { title: string; size?: StepSize };
+
+function toStep(p: PlannedStep): Step {
+  const title = clip(typeof p === "string" ? p : p.title);
+  const size = typeof p === "string" ? undefined : p.size;
+  return size && size !== "medium" ? { title, status: "pending", size } : { title, status: "pending" };
+}
+
+export const LIMITS = { maxTasks: 1000, maxSteps: 100, maxText: 200, ttlMs: 24 * 60 * 60 * 1000 };
+
+export const TIMING = {
+  /** All steps done but finish_task never called: show as done after this long. */
+  autoFinishMs: 2 * 60 * 1000,
+  /** No update at all for this long: show as interrupted. */
+  idleCloseMs: 2 * 60 * 60 * 1000,
+  /** Never call a task stalled sooner than this… */
+  minStallMs: 15 * 60 * 1000,
+  /** …or before this many times the current step's expected duration. */
+  stallFactor: 3,
+  /** Before any step has finished there is no expectation; wait this long. */
+  firstStepStallMs: 30 * 60 * 1000,
+  /** A repeated start_task with the same plan within this window continues the existing task. */
+  duplicateWindowMs: 10 * 60 * 1000,
+};
+
+/** True unless the process is known to have exited. */
+export function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+/** Thrown when a call leaves out task_id and more than one task could be meant. */
+export class AmbiguousTaskError extends Error {
+  constructor(readonly candidates: Task[]) {
+    super(
+      `${candidates.length} tasks are running, so pass task_id to say which one:\n` +
+        candidates.map((t) => `• ${t.id} — ${t.title} (${t.steps.filter((x) => x.status !== "pending").length}/${t.steps.length} steps)`).join("\n"),
+    );
+  }
+}
+
+function percentile(sorted: number[], p: number): number {
+  const i = (sorted.length - 1) * p;
+  const lo = Math.floor(i);
+  return sorted[lo] + (sorted[Math.ceil(i)] - sorted[lo]) * (i - lo);
+}
+
+const clip = (s: string) => s.trim().slice(0, LIMITS.maxText);
+
+/**
+ * ETA = time of the last finished step + average step time × steps left.
+ * If the agent gave an up-front guess, it counts as one extra "sample" so the
+ * first few estimates don't swing wildly, and it fades out as real steps finish.
+ */
+export function snapshot(task: Task, now = Date.now(), alive: (pid: number) => boolean = processAlive): Snapshot {
+  const total = task.steps.length;
+  const finishedSteps = task.steps.filter((s) => s.status !== "pending");
+  const done = task.steps.filter((s) => s.status === "done").length;
+  const resolved = finishedSteps.length;
+
+  const lastAt = finishedSteps.reduce((t, s) => Math.max(t, s.completedAt ?? 0), task.startedAt);
+
+  // Work is measured in size units (small 1, medium 2, large 4), so a large step
+  // is expected to take about four times as long as a small one.
+  const w = (st: Step) => SIZE_WEIGHT[st.size ?? "medium"];
+  const totalUnits = task.steps.filter((s) => s.status !== "skipped" && s.status !== "unreached").reduce((a, s) => a + w(s), 0);
+  const doneUnits = task.steps.filter((s) => s.status === "done").reduce((a, s) => a + w(s), 0);
+  const leftUnits = task.steps.filter((s) => s.status === "pending").reduce((a, s) => a + w(s), 0);
+
+  const guessPerUnit = task.guessMinutes && totalUnits > 0 ? (task.guessMinutes * 60000) / totalUnits : null;
+  const measuredPerUnit = doneUnits > 0 ? (lastAt - task.startedAt) / doneUnits : null;
+  // The agent's guess counts as one typical step's worth of evidence and fades as real steps finish.
+  const priorUnits = total > 0 ? totalUnits / Math.max(1, task.steps.filter((s) => s.status !== "skipped" && s.status !== "unreached").length) : 2;
+
+  let perUnit: number | null = null;
+  let basis: Snapshot["basis"] = "none";
+  if (measuredPerUnit !== null && guessPerUnit !== null) {
+    perUnit = (guessPerUnit * priorUnits + measuredPerUnit * doneUnits) / (priorUnits + doneUnits);
+    basis = "measured";
+  } else if (measuredPerUnit !== null) {
+    perUnit = measuredPerUnit;
+    basis = "measured";
+  } else if (guessPerUnit !== null) {
+    perUnit = guessPerUnit;
+    basis = "guess";
+  }
+  const avgStepMs = perUnit !== null ? perUnit * SIZE_WEIGHT.medium : null;
+
+  const left = total - resolved;
+
+  // What to show can differ from what's stored: tasks nobody finished shouldn't look live forever.
+  // Nothing here is written back, so the AI can still continue the task by its id.
+  const lastActivity = Math.max(task.updatedAt, lastAt);
+  const idleMs = Math.max(0, now - lastActivity);
+  let status = task.status;
+  let finishedAt = task.finishedAt;
+  let autoStatus: Snapshot["autoStatus"];
+  if (status === "running") {
+    if (left === 0 && idleMs > TIMING.autoFinishMs) {
+      [status, finishedAt, autoStatus] = ["done", lastActivity, "auto-finished"];
+    } else if (idleMs > TIMING.idleCloseMs) {
+      [status, finishedAt, autoStatus] = ["interrupted", lastActivity, "idle"];
+    } else if (task.ownerPid && task.ownerPid !== process.pid && !alive(task.ownerPid)) {
+      [status, finishedAt, autoStatus] = ["interrupted", lastActivity, "app-closed"];
+    }
+  }
+
+  let etaAt: number | null = null;
+  let remainingMs: number | null = null;
+  if (status !== "running") {
+    etaAt = finishedAt ?? now;
+    remainingMs = 0;
+  } else if (left === 0) {
+    etaAt = lastAt;
+    remainingMs = 0;
+  } else if (avgStepMs !== null) {
+    etaAt = Math.round(lastAt + perUnit! * leftUnits);
+    remainingMs = etaAt - now;
+  }
+
+  const elapsedMs = (finishedAt ?? now) - task.startedAt;
+  const currentIdx = status === "running" ? task.steps.findIndex((s) => s.status === "pending") : -1;
+  const current = currentIdx >= 0 ? task.steps[currentIdx].title : undefined;
+
+  // A step's duration runs from the previous finish (or the task start) to its own finish.
+  const durations = new Map<Step, number>();
+  let prev = task.startedAt;
+  for (const st of [...finishedSteps].filter((x) => x.status !== "unreached").sort((a, b) => (a.completedAt ?? 0) - (b.completedAt ?? 0))) {
+    durations.set(st, Math.max(0, (st.completedAt ?? prev) - prev));
+    prev = st.completedAt ?? prev;
+  }
+
+  // When step times vary a lot, also give a likely window instead of one confident number.
+  let rangeLowAt: number | undefined;
+  let rangeHighAt: number | undefined;
+  const rates = task.steps
+    .filter((st) => st.status === "done" && durations.has(st))
+    .map((st) => durations.get(st)! / w(st))
+    .sort((a, b) => a - b);
+  if (status === "running" && etaAt !== null && leftUnits > 0 && rates.length >= 2) {
+    const few = rates.length < 4;
+    const low = lastAt + (few ? rates[0] : percentile(rates, 0.25)) * leftUnits;
+    const high = lastAt + (few ? rates[rates.length - 1] : percentile(rates, 0.75)) * leftUnits;
+    const lo = Math.min(low, etaAt);
+    const hi = Math.max(high, etaAt);
+    if (hi - lo >= 20_000 && hi - lastAt >= 1.5 * Math.max(1, lo - lastAt)) [rangeLowAt, rangeHighAt] = [Math.round(lo), Math.round(hi)];
+  }
+
+  // Stalled: running, but silent for far longer than the current step should take.
+  let stalled = false;
+  if (status === "running" && left > 0) {
+    const cur = task.steps[currentIdx];
+    const expected = perUnit !== null && cur ? perUnit * w(cur) : null;
+    const limit = expected === null ? TIMING.firstStepStallMs : Math.max(TIMING.minStallMs, TIMING.stallFactor * expected);
+    stalled = idleMs > limit;
+  }
+
+  const shownSteps = task.steps.map((st) => (status === "interrupted" && st.status === "pending" ? { ...st, status: "unreached" as const } : st));
+
+  const snap: Snapshot = {
+    id: task.id,
+    title: task.title,
+    status,
+    startedAt: task.startedAt,
+    finishedAt,
+    now,
+    elapsedMs,
+    done,
+    total,
+    left,
+    skipped: task.steps.filter((s) => s.status === "skipped").length,
+    currentStep: current,
+    source: task.source,
+    steps: shownSteps.map((st, i) => ({
+      title: st.title,
+      status: st.status,
+      size: st.size,
+      note: st.note,
+      durationMs: durations.get(task.steps[i]),
+      startedAt: i === currentIdx ? lastAt : undefined,
+    })),
+    avgStepMs,
+    workDone: totalUnits > 0 ? doneUnits / totalUnits : 0,
+    etaAt,
+    remainingMs,
+    basis,
+    stalled,
+    idleMs,
+    rangeLowAt,
+    rangeHighAt,
+    autoStatus,
+    statusLine: "",
+  };
+  snap.statusLine = statusLine(snap);
+  return snap;
+}
+
+/**
+ * In-memory store. With a directory, every change is also written to
+ * <dir>/<id>.json so a dashboard served by another process (another Codex or
+ * Claude session on the same computer) can show it too.
+ */
+export interface StoreOptions {
+  /** Also save tasks here so one dashboard can show every session on this computer. */
+  dir?: string;
+  /** Never guess which task a call means (remote mode, where many people share one server). */
+  requireId?: boolean;
+}
+
+export class TaskStore {
+  /** Tasks this process started or has continued. */
+  private tasks = new Map<string, Task>();
+  private lastId: string | null = null;
+  private dir?: string;
+  private requireId: boolean;
+
+  constructor(opts: StoreOptions = {}) {
+    this.dir = opts.dir;
+    this.requireId = !!opts.requireId;
+    if (this.dir) mkdirSync(this.dir, { recursive: true });
+  }
+
+  private isLive(t: Task, now = Date.now()) {
+    return t.status === "running" && snapshot(t, now).status === "running";
+  }
+
+  static defaultDir(): string {
+    return process.env.TASK_ETA_DIR || join(homedir(), ".task-eta", "tasks");
+  }
+
+  /**
+   * Starts a task. If the same plan was started in the last few minutes and is still
+   * running (a retry, or a new model picking the work back up), that task is returned
+   * instead, with reused = true.
+   */
+  create(title: string, steps: PlannedStep[], guessMinutes?: number, source?: string): { task: Task; reused: boolean } {
+    this.prune();
+    const now = Date.now();
+    const planned = steps.slice(0, LIMITS.maxSteps).map(toStep).filter((s) => s.title);
+    if (!planned.length) throw new Error("Give at least one step with a title.");
+    const norm = (x: string) => x.trim().toLowerCase();
+    const sig = JSON.stringify([norm(clip(title) || "Task"), planned.map((p) => norm(p.title))]);
+    for (const t of this.tasks.values()) {
+      if (now - t.startedAt > TIMING.duplicateWindowMs || !this.isLive(t, now)) continue;
+      if (JSON.stringify([norm(t.title), t.steps.map((p) => norm(p.title))]) === sig) {
+        this.lastId = t.id;
+        return { task: t, reused: true };
+      }
+    }
+    const task: Task = {
+      id: randomBytes(6).toString("base64url"),
+      title: clip(title) || "Task",
+      status: "running",
+      startedAt: now,
+      updatedAt: now,
+      guessMinutes: guessMinutes && guessMinutes > 0 ? guessMinutes : undefined,
+      source: source ? clip(source) : undefined,
+      ownerPid: this.dir ? process.pid : undefined,
+      steps: planned,
+    };
+    this.tasks.set(task.id, task);
+    this.lastId = task.id;
+    this.persist(task);
+    return { task, reused: false };
+  }
+
+  /**
+   * Looks up a task. Without an id it only picks one when that's unambiguous:
+   * the single task this process has running. With several running (one server
+   * shared by many chats, as in Claude Desktop) it refuses rather than guess.
+   */
+  get(id?: string): Task {
+    if (id) {
+      // Tasks owned by another process are re-read each time so they stay current.
+      const task = this.tasks.get(id) ?? this.readFile(id);
+      if (!task) throw new Error(`No task with id "${id}". Call start_task first.`);
+      return task;
+    }
+    if (this.requireId) throw new Error("Pass the task_id that start_task returned.");
+    const live = [...this.tasks.values()].filter((t) => this.isLive(t)).sort((a, b) => b.startedAt - a.startedAt);
+    if (live.length > 1) throw new AmbiguousTaskError(live);
+    const task = live[0] ?? (this.lastId ? this.tasks.get(this.lastId) : undefined);
+    if (!task) throw new Error("No task is running. Call start_task first.");
+    return task;
+  }
+
+  /** Running tasks this process knows about, newest first. */
+  running(): Task[] {
+    return [...this.tasks.values()].filter((t) => this.isLive(t)).sort((a, b) => b.startedAt - a.startedAt);
+  }
+
+  /** Takes over a task (e.g. after a restart) so changes are saved under this process. */
+  private adopt(task: Task): Task {
+    if (this.dir) task.ownerPid = process.pid;
+    this.tasks.set(task.id, task);
+    this.lastId = task.id;
+    return task;
+  }
+
+  completeStep(id: string | undefined, opts: { step?: number; note?: string; skip?: boolean }): Task {
+    const task = this.adopt(this.get(id));
+    if (task.status !== "running") throw new Error(`Task "${task.title}" is already ${task.status}.`);
+    const idx = opts.step !== undefined ? opts.step - 1 : task.steps.findIndex((s) => s.status === "pending");
+    const step = task.steps[idx];
+    if (!step) throw new Error(opts.step !== undefined ? `There is no step ${opts.step}; the task has ${task.steps.length} steps.` : "Every step is already finished. Call add_steps or finish_task.");
+    if (step.status !== "pending") throw new Error(`Step ${idx + 1} ("${step.title}") is already ${step.status}.`);
+    step.status = opts.skip ? "skipped" : "done";
+    step.completedAt = Date.now();
+    if (opts.note) step.note = clip(opts.note);
+    this.touch(task);
+    return task;
+  }
+
+  addSteps(id: string | undefined, steps: PlannedStep[]): Task {
+    const task = this.adopt(this.get(id));
+    if (task.status !== "running") throw new Error(`Task "${task.title}" is already ${task.status}.`);
+    const room = LIMITS.maxSteps - task.steps.length;
+    for (const st of steps.slice(0, Math.max(0, room)).map(toStep)) if (st.title) task.steps.push(st);
+    this.touch(task);
+    return task;
+  }
+
+  finish(id: string | undefined, outcome: "done" | "cancelled"): Task {
+    const task = this.adopt(this.get(id));
+    if (task.status !== "running") return task;
+    const now = Date.now();
+    for (const s of task.steps) {
+      if (s.status === "pending") {
+        s.status = outcome === "done" ? "done" : "unreached";
+        s.completedAt = now;
+      }
+    }
+    task.status = outcome;
+    task.finishedAt = now;
+    this.touch(task);
+    return task;
+  }
+
+  /** Removes finished and stopped tasks, from every session when the folder is shared. Returns how many. */
+  clearFinished(): number {
+    let n = 0;
+    const now = Date.now();
+    for (const t of this.list()) {
+      if (snapshot(t, now).status === "running") continue;
+      this.tasks.delete(t.id);
+      if (this.dir) rmSync(join(this.dir, `${t.id}.json`), { force: true });
+      n++;
+    }
+    return n;
+  }
+
+  /** All tasks: this process's, plus any other process's when a directory is shared. */
+  list(): Task[] {
+    const all = new Map(this.tasks);
+    if (this.dir) {
+      for (const f of safeReaddir(this.dir)) {
+        if (!f.endsWith(".json")) continue;
+        const t = this.readFile(f.slice(0, -5));
+        if (t && !all.has(t.id)) all.set(t.id, t);
+      }
+    }
+    return [...all.values()].sort((a, b) => b.startedAt - a.startedAt);
+  }
+
+  private touch(task: Task) {
+    task.updatedAt = Date.now();
+    this.persist(task);
+  }
+
+  private persist(task: Task) {
+    if (!this.dir) return;
+    const file = join(this.dir, `${task.id}.json`);
+    const tmp = `${file}.${process.pid}.tmp`;
+    writeFileSync(tmp, JSON.stringify(task));
+    renameSync(tmp, file);
+  }
+
+  private readFile(id: string): Task | undefined {
+    if (!this.dir || !/^[A-Za-z0-9_-]+$/.test(id)) return undefined;
+    try {
+      return JSON.parse(readFileSync(join(this.dir, `${id}.json`), "utf8")) as Task;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Drops tasks older than a day and caps how many are kept. */
+  private prune() {
+    const cutoff = Date.now() - LIMITS.ttlMs;
+    const sorted = [...this.tasks.values()].sort((a, b) => b.updatedAt - a.updatedAt);
+    sorted.forEach((t, i) => {
+      if (t.updatedAt < cutoff || i >= LIMITS.maxTasks) this.tasks.delete(t.id);
+    });
+    if (this.dir) {
+      for (const f of safeReaddir(this.dir)) {
+        if (!f.endsWith(".json")) continue;
+        const t = this.readFile(f.slice(0, -5));
+        if (t && t.updatedAt < cutoff) rmSync(join(this.dir, f), { force: true });
+      }
+    }
+  }
+}
+
+function safeReaddir(dir: string): string[] {
+  try {
+    return readdirSync(dir);
+  } catch {
+    return [];
+  }
+}

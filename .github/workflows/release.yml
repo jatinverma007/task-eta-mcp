@@ -1,0 +1,30 @@
+# Publishes to npm when you publish a GitHub release (tag like v1.2.1).
+# Uses npm trusted publishing: no npm token is stored in GitHub.
+# One-time setup on npmjs.com: package Settings → Trusted publishing →
+# GitHub Actions, repository jatinverma007/task-eta-mcp, workflow release.yml.
+name: Release
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - run: npm install -g npm@latest
+      - run: npm ci
+      - run: npm run build
+      - run: npm test
+      - name: Check the tag matches package.json
+        run: test "v$(node -p "require('./package.json').version")" = "${{ github.event.release.tag_name }}"
+      - run: npm publish --access public --provenance

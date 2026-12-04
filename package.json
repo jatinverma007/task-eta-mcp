@@ -1,0 +1,61 @@
+{
+  "name": "task-eta-mcp",
+  "version": "1.2.1",
+  "description": "MCP server that shows elapsed time, steps done and estimated time left for AI agent tasks. Works with Codex, Claude and ChatGPT.",
+  "main": "dist/index.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.json && tsc -p tsconfig.ui.json && node scripts/build-ui.mjs && chmod +x dist/index.js",
+    "start": "node dist/index.js",
+    "start:http": "node dist/index.js --http",
+    "test": "node --test test/*.test.mjs"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "codex",
+    "claude",
+    "chatgpt",
+    "progress",
+    "eta",
+    "mcp-apps",
+    "claude-code",
+    "ai-agents",
+    "dashboard",
+    "countdown"
+  ],
+  "author": "Jatin Verma",
+  "license": "MIT",
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^2.0.4",
+    "@modelcontextprotocol/node": "^2.1.2",
+    "@modelcontextprotocol/server": "^2.4.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/client": "^2.4.0",
+    "@types/node": "^26.6.11",
+    "esbuild": "^0.28.2",
+    "typescript": "^7.0.2"
+  },
+  "type": "module",
+  "bin": {
+    "task-eta-mcp": "dist/index.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jatinverma007/task-eta-mcp.git"
+  },
+  "homepage": "https://github.com/jatinverma007/task-eta-mcp#readme",
+  "bugs": {
+    "url": "https://github.com/jatinverma007/task-eta-mcp/issues"
+  }
+}
