@@ -183,3 +183,20 @@ test("uneven step times give a likely range; even ones don't", () => {
   ], { updatedAt: S + 121_000 });
   assert.equal(snapshot(even, S + 121_000).rangeLowAt, undefined);
 });
+
+test("remote mode behind a tunnel accepts the public URL's host, nothing else", async () => {
+  const port = 49000 + Math.floor(Math.random() * 900);
+  const proc = spawn(process.execPath, [entry, "--http", "--port", String(port), "--public-url", "https://abc.trycloudflare.com"], { stdio: ["ignore", "ignore", "pipe"] });
+  let ready = "";
+  for (let i = 0; i < 50 && !ready.includes("remote mode"); i++) await new Promise((r) => (proc.stderr.once("data", (d) => ((ready += d), r())), setTimeout(r, 100)));
+  const { request } = await import("node:http");
+  const status = (host) =>
+    new Promise((resolve, reject) => request({ host: "127.0.0.1", port, path: "/healthz", headers: { host } }, (r) => (r.resume(), resolve(r.statusCode))).on("error", reject).end());
+  try {
+    assert.equal(await status("abc.trycloudflare.com"), 200);
+    assert.equal(await status("localhost"), 200);
+    assert.equal(await status("evil.example"), 403);
+  } finally {
+    proc.kill();
+  }
+});

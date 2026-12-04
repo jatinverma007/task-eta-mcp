@@ -3,7 +3,7 @@ import { createServer as createHttpServer, type Server } from "node:http";
 import { parseArgs } from "node:util";
 import { createMcpHandler } from "@modelcontextprotocol/server";
 import { serveStdio } from "@modelcontextprotocol/server/stdio";
-import { localhostHostValidation, toNodeHandler } from "@modelcontextprotocol/node";
+import { hostHeaderValidation, localhostHostValidation, toNodeHandler } from "@modelcontextprotocol/node";
 import { createServer, NAME, VERSION } from "./server.js";
 import { TaskStore } from "./store.js";
 import { handleDashboard } from "./web.js";
@@ -77,7 +77,17 @@ if (positionals[0] === "dashboard") {
   const store = new TaskStore({ requireId: true });
   const listAll = isLoopback(host);
   const mcp = toNodeHandler(createMcpHandler(() => createServer({ store, dashboardUrl: () => publicUrl || undefined })));
-  const validateHost = isLoopback(host) ? localhostHostValidation() : null;
+  // Bound to localhost (e.g. behind a tunnel): accept localhost, plus the public URL's
+  // hostname so tunnels like cloudflared or ngrok work without rewriting the Host header.
+  let publicHost: string | undefined;
+  try {
+    publicHost = publicUrl ? new URL(publicUrl).hostname : undefined;
+  } catch {
+    log(`ignoring invalid --public-url: ${publicUrl}`);
+  }
+  const validateHost = isLoopback(host)
+    ? hostHeaderValidation(["localhost", "127.0.0.1", "[::1]", ...(publicHost && !isLoopback(publicHost) ? [publicHost] : [])])
+    : null;
 
   createHttpServer(async (req, res) => {
     if (validateHost && !validateHost(req, res)) return;

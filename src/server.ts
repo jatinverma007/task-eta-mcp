@@ -5,7 +5,7 @@ import { z } from "zod";
 import { AmbiguousTaskError, snapshot, type TaskStore } from "./store.js";
 
 export const NAME = "task-eta";
-export const VERSION = "1.2.1";
+export const VERSION = "1.2.2";
 const WIDGET_URI = "ui://task-eta/progress-v1.html";
 
 export const INSTRUCTIONS = `Task ETA shows the user how long your current piece of work will take.

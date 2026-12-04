@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.2.2
+- Remote mode behind a tunnel: `--public-url` now also tells the server to accept requests for that address, so cloudflared or ngrok work without rewriting the Host header.
+- README: one-line install section, `@latest` in every install command, corrected tunnel steps, Codex remote setup.
+
 ## 1.2.1
 - Repository, homepage and issue links on npm. No code changes.
 

@@ -19,6 +19,17 @@ Add biometric login — ⏱ 4m 12s elapsed · 3/7 steps · ~5m 36s left
 Now: Handle fallback to passcode
 ```
 
+## Install in one line
+
+Needs Node.js 20 or newer. On any computer:
+
+```bash
+claude mcp add --scope user task-eta -- npx -y task-eta-mcp@latest   # Claude Code
+codex mcp add task-eta -- npx -y task-eta-mcp@latest                 # Codex, ChatGPT desktop app
+```
+
+Then ask your AI: *"Use task-eta to track this: …"* and open <http://127.0.0.1:4545>. Other apps are below.
+
 ## How it works
 
 The AI calls these tools while it works:
@@ -69,7 +80,7 @@ None of these states overwrite the saved task: if the AI comes back and continue
 The dashboard is served while an AI session with task-eta is open. To keep it up all the time, run it on its own:
 
 ```bash
-npx -y task-eta-mcp dashboard
+npx -y task-eta-mcp@latest dashboard
 ```
 
 Running tasks show as live cards with time per step; finished and stopped tasks collapse into rows you can expand. **Clear finished** removes old ones.
@@ -78,19 +89,12 @@ Running tasks show as live cards with time per step; finished and stopped tasks 
 
 Requires Node.js 20 or newer.
 
-Once the package is published to npm, every client can start it with `npx -y task-eta-mcp`. Until then, build it locally and use `node /full/path/to/task-eta-mcp/dist/index.js` in place of `npx -y task-eta-mcp` below:
-
-```bash
-cd task-eta-mcp
-npm install
-npm run build
-npm test        # optional: end-to-end tests over stdio and HTTP
-```
+Every client starts it with `npx -y task-eta-mcp@latest`. Keeping `@latest` makes sure you get new versions instead of an older copy npx saved earlier. To run your own build instead, use `node /full/path/to/task-eta-mcp/dist/index.js` (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Codex (CLI, IDE extension, ChatGPT desktop app)
 
 ```bash
-codex mcp add task-eta -- npx -y task-eta-mcp
+codex mcp add task-eta -- npx -y task-eta-mcp@latest
 ```
 
 or add to `~/.codex/config.toml`:
@@ -104,7 +108,7 @@ args = ["-y", "task-eta-mcp"]
 ### Claude Code
 
 ```bash
-claude mcp add --scope user task-eta -- npx -y task-eta-mcp
+claude mcp add --scope user task-eta -- npx -y task-eta-mcp@latest
 ```
 
 ### Claude Desktop
@@ -114,7 +118,7 @@ Settings → Developer → Edit Config, then add to `claude_desktop_config.json`
 ```json
 {
   "mcpServers": {
-    "task-eta": { "command": "npx", "args": ["-y", "task-eta-mcp"] }
+    "task-eta": { "command": "npx", "args": ["-y", "task-eta-mcp@latest"] }
   }
 }
 ```
@@ -126,7 +130,7 @@ Settings → Developer → Edit Config, then add to `claude_desktop_config.json`
 ```json
 {
   "mcpServers": {
-    "task-eta": { "command": "npx", "args": ["-y", "task-eta-mcp"] }
+    "task-eta": { "command": "npx", "args": ["-y", "task-eta-mcp@latest"] }
   }
 }
 ```
@@ -138,15 +142,28 @@ Web apps can't launch a program on your computer, so they need the server runnin
 1. Run it in remote mode somewhere reachable:
 
    ```bash
-   npx -y task-eta-mcp --http --host 0.0.0.0 --port 3000 --public-url https://your-domain.example
+   npx -y task-eta-mcp@latest --http --host 0.0.0.0 --port 3000 --public-url https://your-domain.example
    ```
 
-   - **To try it quickly** from your own machine: run `npx -y task-eta-mcp --http`, then expose it with a tunnel, e.g. `cloudflared tunnel --url http://localhost:3000` or `ngrok http 3000`. Note: in this mode bind to localhost (the default) — the tunnel forwards to it.
+   - **To try it quickly** from your own machine, start a tunnel first and note its https address:
+
+     ```bash
+     cloudflared tunnel --url http://localhost:3000      # or: ngrok http 3000
+     ```
+
+     Then start task-eta with that address, so it accepts requests for it:
+
+     ```bash
+     npx -y task-eta-mcp@latest --http --public-url https://your-tunnel.trycloudflare.com
+     ```
+
+     The tunnel address changes every time the tunnel restarts; update it in your app when it does. (Alternatively, keep the tunnel's Host header as `localhost`: `cloudflared tunnel --url http://localhost:3000 --http-host-header localhost`.)
    - **To host it for real:** deploy with the included `Dockerfile` to Render, Fly.io, Railway, Google Cloud Run or similar. Set `PUBLIC_URL` to the service's https address.
 
 2. Connect it:
    - **ChatGPT:** Settings → Apps & Connectors → Advanced → turn on Developer mode, then create a connector with URL `https://your-domain.example/mcp` and authentication *None*. Availability depends on your ChatGPT plan, and on Business/Enterprise a workspace admin may need to allow developer mode first.
    - **claude.ai:** Settings → Connectors → Add custom connector, URL `https://your-domain.example/mcp`.
+   - **Codex (remote):** `codex mcp add task-eta --url https://your-domain.example/mcp`, or in the ChatGPT desktop app: Settings → MCP servers → Add server → Streamable HTTP.
 
 In remote mode, task ids are random and the "list all tasks" page is turned off, so people only see tasks they hold a link to. Tasks are kept in memory for 24 hours (up to 1,000). There's no sign-in, so don't put secrets in task titles.
 
@@ -181,7 +198,7 @@ npm login
 npm publish            # rename in package.json first if "task-eta-mcp" is taken
 ```
 
-After that, the `npx -y task-eta-mcp` commands above work for anyone. You can also list it in the official MCP Registry (registry.modelcontextprotocol.io) so clients can find it.
+After that, the `npx -y task-eta-mcp@latest` commands above work for anyone. You can also list it in the official MCP Registry (registry.modelcontextprotocol.io) so clients can find it.
 
 ## Project layout
 
