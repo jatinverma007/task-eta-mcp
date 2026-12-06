@@ -4,7 +4,7 @@
 [![CI](https://github.com/jatinverma007/task-eta-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/jatinverma007/task-eta-mcp/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-![task-eta dashboard](docs/dashboard.png)
+<img src="docs/dashboard.png" alt="task-eta dashboard: a running task with two subagent steps running at once, and finished tasks below" width="860">
 
 An MCP server that shows how long your AI's current task will take:
 
@@ -95,7 +95,7 @@ Running tasks show as live cards with time per step; finished and stopped tasks 
 
 ## Install
 
-Requires Node.js 22 or newer.
+Requires Node.js 22 or newer. task-eta is listed in the [official MCP Registry](https://registry.modelcontextprotocol.io/v0.1/servers?search=io.github.jatinverma007/task-eta-mcp) as `io.github.jatinverma007/task-eta-mcp`, so apps and directories that read the registry can find it.
 
 Every MCP client starts it with `npx -y task-eta-mcp@latest`. Keeping `@latest` makes sure you get new versions instead of an older copy npx saved earlier. To run your own build instead, use `node /full/path/to/task-eta-mcp/dist/index.js` (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
@@ -287,9 +287,11 @@ Over 2/3 done        20            ±11%      17 of 20     about right
 ## Uninstall
 
 ```bash
-claude mcp remove --scope user task-eta   # Claude Code
+claude mcp remove --scope user task-eta   # Claude Code (MCP server)
+task-eta-mcp hooks-uninstall              # Claude Code hooks, if you installed them
+npm uninstall -g task-eta-mcp             # the global install used by the hooks
 codex mcp remove task-eta                 # Codex
-rm -rf ~/.task-eta                        # saved tasks
+rm -rf ~/.task-eta                        # saved tasks, history and accuracy scores
 ```
 
 For Claude Desktop, Cursor or VS Code, delete the `task-eta` entry from the config file.

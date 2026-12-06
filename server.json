@@ -1,0 +1,22 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.jatinverma007/task-eta-mcp",
+  "title": "Task ETA",
+  "description": "Live ETA for AI agent tasks: time elapsed, steps done, and a countdown that updates each step.",
+  "repository": {
+    "url": "https://github.com/jatinverma007/task-eta-mcp",
+    "source": "github"
+  },
+  "websiteUrl": "https://www.npmjs.com/package/task-eta-mcp",
+  "version": "1.4.3",
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "task-eta-mcp",
+      "version": "1.4.3",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}

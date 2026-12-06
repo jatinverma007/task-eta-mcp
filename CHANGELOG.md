@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.4.3
+- Listed in the official MCP Registry as `io.github.jatinverma007/task-eta-mcp` (`server.json`, and `mcpName` in package.json). A test checks that the versions in package.json, server.json and the code agree.
+- README: a new screenshot (parallel steps and a Claude Code hooks task), and the uninstall steps now cover the hooks and the global install.
+
 ## 1.4.2
 - **Parallel steps (subagents).** `complete_step` takes `start: [step numbers]` for steps that begin now. The card shows "N steps running at once" with a timer on each, the estimate waits for the slowest running step instead of adding them all up, and **No updates** appears only after 30 minutes of silence, since subagents often report nothing for a long time. Costs about 60 more tokens of tool definitions than 1.4.1 (≈740).
 - **Learning from honest step times.** A step with a start time is timed from that start. Steps ticked off in a quick burst after a long wait (parallel work, or a list completed at the end of a turn) are learned together as a rate per unit of work, not as "18 minutes for the first, 0s for the rest".
