@@ -12,7 +12,7 @@ An MCP server that shows how long your AI's current task will take:
 - **Steps done out of total**, for example 3 of 7
 - **Estimated time left**, which counts down live and is re-estimated each time a step finishes
 
-Works with any MCP client: Claude Code, Codex (CLI, IDE extension, ChatGPT desktop app), Claude Desktop, Cursor, VS Code, and ChatGPT or claude.ai through a remote server.
+Works with any MCP client: Claude Code, Codex (CLI, IDE extension, ChatGPT desktop app), Claude Desktop, Cursor, VS Code, and ChatGPT or claude.ai through a remote server. In Claude Code it can also follow Claude's own task list through [hooks](#claude-code-without-tool-calls-hooks), so the AI doesn't have to report anything. `task-eta-mcp stats` shows [how accurate](#how-accurate-is-it) past estimates were.
 
 ```
 Add biometric login — ⏱ 4m 12s elapsed · 3/7 steps · ~5m 36s left
@@ -21,7 +21,7 @@ Now: Handle fallback to passcode
 
 ## Install in one line
 
-Needs Node.js 20 or newer. On any computer:
+Needs Node.js 22 or newer. On any computer:
 
 ```bash
 claude mcp add --scope user task-eta -- npx -y task-eta-mcp@latest   # Claude Code
@@ -29,6 +29,8 @@ codex mcp add task-eta -- npx -y task-eta-mcp@latest                 # Codex, Ch
 ```
 
 Then ask your AI: *"Use task-eta to track this: …"* and open <http://127.0.0.1:4545>. Other apps are below.
+
+For Claude Code, [hooks](#claude-code-without-tool-calls-hooks) are the alternative to the MCP server: `npm install -g task-eta-mcp@latest && task-eta-mcp hooks-install`.
 
 ## How it works
 
@@ -77,7 +79,7 @@ None of these states overwrite the saved task: if the AI comes back and continue
 
 | Client | What you see |
 |---|---|
-| Every client | The status line after each tool call, e.g. `⏱ 4m 12s elapsed · 3/7 steps · ~5m 36s left`. |
+| Every MCP client | The status line after each tool call, e.g. `⏱ 4m 12s elapsed · 3/7 steps · ~5m 36s left`. With Claude Code [hooks](#claude-code-without-tool-calls-hooks) there are no tool calls, so use the dashboard. |
 | Local installs (Claude Code, Codex, Claude Desktop, Cursor, VS Code) | A **live dashboard** at <http://127.0.0.1:4545> you can keep open beside your work. It shows tasks from every session on your computer; the browser tab title and icon show the time left. |
 | Apps that support in-chat UI ([MCP Apps](https://modelcontextprotocol.io/extensions/apps)) | A live progress card inside the chat. Support varies by app and version, so if you don't see one, use the dashboard. |
 
@@ -91,9 +93,9 @@ Running tasks show as live cards with time per step; finished and stopped tasks 
 
 ## Install
 
-Requires Node.js 20 or newer.
+Requires Node.js 22 or newer.
 
-Every client starts it with `npx -y task-eta-mcp@latest`. Keeping `@latest` makes sure you get new versions instead of an older copy npx saved earlier. To run your own build instead, use `node /full/path/to/task-eta-mcp/dist/index.js` (see [CONTRIBUTING.md](CONTRIBUTING.md)).
+Every MCP client starts it with `npx -y task-eta-mcp@latest`. Keeping `@latest` makes sure you get new versions instead of an older copy npx saved earlier. To run your own build instead, use `node /full/path/to/task-eta-mcp/dist/index.js` (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Codex (CLI, IDE extension, ChatGPT desktop app)
 
@@ -117,28 +119,28 @@ claude mcp add --scope user task-eta -- npx -y task-eta-mcp@latest
 
 ### Claude Code without tool calls (hooks)
 
-Instead of asking the AI to report its steps, task-eta can read Claude Code's own task list through [hooks](https://code.claude.com/docs/en/hooks). Every task Claude creates becomes a step, and every task it completes ticks one off. The AI doesn't need to remember anything, and it costs no tokens.
+Instead of asking the AI to report its steps, task-eta can follow Claude Code's own task list through [hooks](https://code.claude.com/docs/en/hooks). Every task Claude creates becomes a step, and every task it completes ticks one off. There are no task-eta tools for the AI to call or forget.
 
-1. Install it globally, so each hook starts quickly (hooks run on every event):
-   ```bash
-   npm install -g task-eta-mcp@latest
-   ```
-2. Print the hook settings and add them to `~/.claude/settings.json` (all projects) or `.claude/settings.json` (one project). If the file already has a `"hooks"` section, merge the entries into it:
-   ```bash
-   task-eta-mcp hooks-config
-   ```
-3. Keep the dashboard open in another terminal, and restart Claude Code:
-   ```bash
-   task-eta-mcp dashboard
-   ```
+```bash
+npm install -g task-eta-mcp@latest   # global, so each hook starts in about 0.15 s
+task-eta-mcp hooks-install           # adds the hooks to ~/.claude/settings.json (--project: ./.claude/settings.json)
+task-eta-mcp dashboard               # keep this open in another terminal
+```
 
-What happens:
+Then restart Claude Code. `hooks-install` keeps your other settings and hooks, saves the old file as `settings.json.bak`, and is safe to run again (it also upgrades older task-eta entries). `task-eta-mcp hooks-uninstall` removes them. To edit the file yourself instead, `task-eta-mcp hooks-config` prints the settings.
+
+What `hooks-install` sets up:
+- **Claude Code's task list is turned on** (`CLAUDE_CODE_ENABLE_TODO_TOOLS=1`). On models newer than Opus 4.7, Sonnet 4.6 and Haiku 4.5, Claude Code [leaves the task tools out by default](https://code.claude.com/docs/en/tools-reference#task-tool-availability), and Claude keeps its plan in its head. Without the task list there's nothing for the hooks to follow. If you've set this variable to something else yourself, it's left alone.
+- **A one-line reminder when a session starts**, asking Claude to create a task per step for work with 3 or more steps and to complete them as it goes.
+- **Hooks** on `TaskCreated`, `TaskCompleted`, `TaskUpdate` (deleted tasks are shown as skipped), `TodoWrite` (sessions with `CLAUDE_CODE_ENABLE_TASKS=0`), `Stop` and `SessionEnd`.
+
+What you'll see:
 - Claude's tasks in a session become one task-eta task called "Claude Code in *your folder*".
-- When Claude finishes its turn with every step done, the task is finished. With steps still open, it stays running, since Claude may be waiting for you.
+- When Claude finishes its turn with every step done, the task is finished. With steps still open it stays running, since Claude may be waiting for you.
 - Ending the session (`/exit`, `/clear`) closes the task, as stopped if steps were left.
-- Older Claude Code versions, which keep a todo list instead of tasks, are tracked through `TodoWrite`.
+- Short jobs may have no card at all: Claude still decides when a task list is worth making. Asking for one helps: *"Use your task list for this."*
 
-Use hooks or the MCP server in Claude Code, not both: with both, a task the AI also reports shows up twice. The hooks only know the steps, not their sizes, so every step counts as medium.
+Cost: no task-eta tools are added, but the task tools themselves take some context, plus about 50 tokens for the reminder per session. Use hooks or the MCP server in Claude Code, not both: with both, a task the AI also reports shows up twice. The hooks only know the steps, not their sizes, so every step counts as medium.
 
 ### Claude Desktop
 
@@ -242,7 +244,8 @@ Over 2/3 done        20            ±11%      17 of 20     about right
 |---|---|---|
 | `dashboard` (command) | — | Run only the live dashboard until Ctrl+C |
 | `stats` (command) | — | Show how accurate past estimates were |
-| `hooks-config` (command) | — | Print Claude Code hook settings ([hooks](#claude-code-without-tool-calls-hooks)) |
+| `hooks-install`, `hooks-uninstall` (commands) | — | Add or remove the Claude Code [hooks](#claude-code-without-tool-calls-hooks) in `~/.claude/settings.json`; with `--project`, in `./.claude/settings.json` |
+| `hooks-config` (command) | — | Print the hook settings instead of installing them |
 | `hook` (command) | — | Run by Claude Code for each hook event; reads the event from stdin |
 | `TASK_ETA_DEBUG=1` | off | `hook`: print what each event changed, to stderr |
 | `--http` | off | Remote mode: Streamable HTTP at `/mcp` |
@@ -268,7 +271,7 @@ Over 2/3 done        20            ±11%      17 of 20     about right
 | Claude Desktop: `spawn npx ENOENT` | Use the full path from `which npx` as the command (see [Claude Desktop](#claude-desktop)). |
 | The AI never starts a timer | Ask for it: *"Use task-eta to track this"*, or add the instruction above. |
 | "N tasks are running, so pass task_id" | Expected when several chats share one server (Claude Desktop): the AI should retry with the task_id it was given. |
-| Hooks: nothing shows up | Run `task-eta-mcp hooks-config` again and check the settings were saved, type `/hooks` in Claude Code to see them, then restart Claude Code. Make sure `task-eta-mcp` runs from your terminal (`npm install -g task-eta-mcp@latest`). |
+| Hooks: nothing shows up | Check that Claude actually made a task list: tracked work shows TaskCreate calls in the terminal; a plan written as plain text isn't tracked. Then type `/hooks` in Claude Code to see the task-eta entries, and make sure `task-eta-mcp` runs from your terminal (`npm install -g task-eta-mcp@latest`). Run `task-eta-mcp hooks-install` again, then restart Claude Code. For details, start Claude Code with `TASK_ETA_DEBUG=1`. |
 | A task is stuck on **No updates** | The AI stopped reporting. Use **Mark done** or **Stop** on the dashboard, or ask the AI to call `finish_task`. |
 | "403 Forbidden" through a tunnel | Start task-eta with `--public-url` set to the tunnel's https address. |
 
@@ -276,7 +279,7 @@ Over 2/3 done        20            ±11%      17 of 20     about right
 
 - **Local mode** saves task titles, step names and notes as JSON files in `~/.task-eta/tasks` on your computer, and serves the dashboard only to your own machine. Nothing is sent anywhere else. Tasks older than 24 hours are deleted. Step titles and times (not notes) are also kept in `~/.task-eta/tasks/.history.json`, the last 300 per project, to learn how long work takes. Delete that file to reset the learning. Scores of past estimates (times and errors, no titles) are kept in `~/.task-eta/tasks/.accuracy.json`, the last 500 tasks. With hooks, the Claude Code session id is stored only as a hash.
 - **Remote mode** keeps tasks in the server's memory only; see the note above about links.
-- **Cost:** with [hooks](#claude-code-without-tool-calls-hooks), nothing: no tools are added and the AI makes no calls. With the MCP server, about 680 tokens of tool definitions per request while task-eta is installed, and about 25–40 tokens per tool call. A typical 8-step task uses roughly 260 tokens of replies. The full task data for the in-chat card is sent in `_meta`, which apps give to their UI, not to the model.
+- **Cost:** with [hooks](#claude-code-without-tool-calls-hooks), no task-eta tools are added and the AI makes no task-eta calls (Claude Code's own task tools and a one-line reminder take some context). With the MCP server, about 680 tokens of tool definitions per request while task-eta is installed, and about 25–40 tokens per tool call. A typical 8-step task uses roughly 260 tokens of replies. The full task data for the in-chat card is sent in `_meta`, which apps give to their UI, not to the model.
 
 ## Uninstall
 
@@ -295,9 +298,10 @@ src/format.ts     ETA math types and text formatting (shared with the browser vi
 src/store.ts      Tasks, steps and the estimate
 src/server.ts     MCP tools, instructions and the in-chat widget resource
 src/web.ts        Live dashboard routes
-src/hooks.ts      Claude Code hooks adapter
+src/hooks.ts      Claude Code hooks adapter, hooks-install / hooks-uninstall
 src/index.ts      Command line: local (stdio) and remote (HTTP) modes
 ui/               Browser views: in-chat widget (MCP Apps) and dashboard
+scripts/          Bundles the browser views into single HTML files (npm run build)
 test/             End-to-end tests with the official MCP client
 ```
 

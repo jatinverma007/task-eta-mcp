@@ -13,9 +13,10 @@ style.textContent =
    .top h1 { font-size: 17px; font-weight: 650; margin: 0; }
    .top .count { color: var(--muted); font-size: 13px; }
    section.group + section.group { margin-top: 28px; }
+   .group-head[hidden] { display: none; }
    .group-head { display: flex; align-items: center; justify-content: space-between; margin: 0 2px 10px; }
    .group-head h2 { font-size: 12px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: .06em; margin: 0; }
-   .group-body { display: grid; gap: 12px; }
+   .group-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
    .group-body.rows { gap: 0; background: var(--bg); border: 1px solid var(--line); border-radius: 14px; padding: 4px; }
    .group-body.rows .task { border: 0; background: transparent; }
    .group-body.rows .task + .task { border-top: 1px solid var(--line); border-radius: 0; }
@@ -32,6 +33,7 @@ main.innerHTML = `
 document.body.append(main);
 
 const runningBody = main.querySelector("#running .group-body") as HTMLElement;
+const runningHead = main.querySelector("#running .group-head") as HTMLElement;
 const earlierBody = main.querySelector("#earlier .group-body") as HTMLElement;
 const earlierSection = main.querySelector("#earlier") as HTMLElement;
 const count = main.querySelector(".count") as HTMLElement;
@@ -59,6 +61,7 @@ async function refresh() {
     const earlier = snaps.filter((s) => s.status !== "running").sort((a, b) => (b.finishedAt ?? 0) - (a.finishedAt ?? 0));
 
     for (const id of [...views.keys()]) if (!snaps.some((s) => s.id === id)) views.delete(id);
+    runningHead.hidden = false;
     runningBody.replaceChildren(...running.map((s) => viewFor(s).el));
     earlierBody.replaceChildren(...earlier.map((s) => viewFor(s).el));
 
@@ -71,7 +74,8 @@ async function refresh() {
     count.textContent = running.length ? `${running.length} running` : "";
     updateTabAndIcon(running[0]);
   } catch {
-    runningBody.innerHTML = `<div class="note">${single ? "Task not found." : "Can't reach the task server. Is an AI session with task-eta open, or <code>npx task-eta-mcp dashboard</code> running?"}</div>`;
+    runningHead.hidden = !!single;
+    runningBody.innerHTML = `<div class="note">${single ? "Task not found. It may have been cleared, or it's more than a day old." : "Can't reach the task server. Is an AI session with task-eta open, or <code>npx task-eta-mcp dashboard</code> running?"}</div>`;
     earlierSection.hidden = true;
     updateTabAndIcon(undefined);
   }

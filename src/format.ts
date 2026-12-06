@@ -111,6 +111,14 @@ export function formatDuration(ms: number): string {
   return `${sec}s`;
 }
 
+/** Steps that count toward the total: skipped ones were dropped from the plan. */
+export const planned = (s: Pick<Snapshot, "total" | "skipped">) => s.total - s.skipped;
+
+/** "likely 1m–3m", or "up to 3m" once the early end of the window has passed. */
+export function rangeText(lowMs: number, highMs: number): string {
+  return lowMs < 1000 ? `up to ${formatDuration(highMs)}` : `likely ${formatDuration(lowMs)}–${formatDuration(highMs)}`;
+}
+
 type RemainingInput = Pick<Snapshot, "status" | "remainingMs" | "basis" | "left" | "stalled" | "idleMs"> & { rangeLowMs?: number | null; rangeHighMs?: number | null };
 
 export function remainingText(s: RemainingInput): string {
@@ -121,7 +129,7 @@ export function remainingText(s: RemainingInput): string {
   if (s.left === 0) return "all steps done";
   if (s.remainingMs === null) return "estimating after the first step";
   if (s.remainingMs < 0) return `running ${formatDuration(-s.remainingMs)} over estimate`;
-  const range = s.rangeLowMs != null && s.rangeHighMs != null ? ` (likely ${formatDuration(s.rangeLowMs)}–${formatDuration(s.rangeHighMs)})` : "";
+  const range = s.rangeLowMs != null && s.rangeHighMs != null ? ` (${rangeText(s.rangeLowMs, s.rangeHighMs)})` : "";
   const why = s.basis === "guess" ? " (initial guess)" : s.basis === "history" ? " (from past runs)" : "";
   return `~${formatDuration(s.remainingMs)} left${range}${why}`;
 }
@@ -129,7 +137,7 @@ export function remainingText(s: RemainingInput): string {
 export function statusLine(s: Snapshot): string {
   const lowMs = s.rangeLowAt !== undefined ? Math.max(0, s.rangeLowAt - s.now) : null;
   const highMs = s.rangeHighAt !== undefined ? Math.max(0, s.rangeHighAt - s.now) : null;
-  return `⏱ ${formatDuration(s.elapsedMs)} elapsed · ${s.done}/${s.total} steps · ${remainingText({ ...s, rangeLowMs: lowMs, rangeHighMs: highMs })}`;
+  return `⏱ ${formatDuration(s.elapsedMs)} elapsed · ${s.done}/${planned(s)} steps · ${remainingText({ ...s, rangeLowMs: lowMs, rangeHighMs: highMs })}`;
 }
 
 
@@ -137,8 +145,9 @@ export function statusLine(s: Snapshot): string {
 export function sourceLabel(source?: string): string | undefined {
   if (!source) return undefined;
   const n = source.toLowerCase();
-  if (n.includes("claude-code") || n === "claude code") return "Claude Code";
-  if (n.includes("claude")) return "Claude";
+  if (n.includes("claude-code") || n.includes("claude code")) return n.includes("hooks") ? "Claude Code (hooks)" : "Claude Code";
+  // Claude desktop's agent mode names itself "local-agent-mode-<server>".
+  if (n.includes("claude") || n.startsWith("local-agent-mode")) return "Claude";
   if (n.includes("codex")) return "Codex";
   if (n.includes("chatgpt") || n.includes("openai")) return "ChatGPT";
   if (n.includes("cursor")) return "Cursor";

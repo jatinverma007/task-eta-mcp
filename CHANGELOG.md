@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.4.1
+- **Claude Code hooks now see Claude's task list on newer models.** Claude Code leaves its task tools out by default on newer models, so in 1.4.0 the hooks often had nothing to follow. `task-eta-mcp hooks-install` turns them on (`CLAUDE_CODE_ENABLE_TODO_TOOLS=1`), adds a one-line reminder at session start asking Claude to keep a task list for multi-step work, and installs the hooks into `~/.claude/settings.json` (or `--project`), keeping other settings and saving a `.bak`. `hooks-uninstall` removes them.
+- Hooks: a task Claude deletes is shown as skipped, so it no longer keeps the task open.
+- Dashboard: a long task title no longer widens the page (it pushed **Mark done** and **Stop** off-screen on every card). Skipped steps no longer count toward the total ("2 of 4 · 1 skipped"), the same on cards, rows and the status line. A range whose early end has passed reads "up to 29s" instead of "likely 0s–29s". Over the estimate, "Finish at" becomes "Was due". A missing task's page no longer shows a "Running" heading. Claude desktop's agent mode is labelled "Claude".
+- Node.js 22 or newer (Node 20 is end-of-life). CI tests Node 22, 24 and 26; the Docker image uses Node 24.
+
 ## 1.4.0
 - **Claude Code hooks: progress without tool calls.** `task-eta-mcp hook` reads Claude Code's own task list (`TaskCreated`, `TaskCompleted`, or `TodoWrite` on older versions) and turns it into a task-eta task, finished when Claude stops with every step done or when the session ends. No tokens, and nothing for the AI to remember. `task-eta-mcp hooks-config` prints the settings to add.
 - **Accuracy log.** Every estimate is saved while a task runs and scored when it finishes (`~/.task-eta/tasks/.accuracy.json`). `task-eta-mcp stats` shows how far off estimates were at the start, a third of the way, two thirds, and near the end.

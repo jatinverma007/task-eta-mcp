@@ -4,8 +4,8 @@
 // Claude Code runs `task-eta-mcp hook` on each event and pipes the event as JSON to stdin.
 // Each run is a short-lived process; everything lives in the shared task folder.
 import { createHash } from "node:crypto";
-import { closeSync, openSync, rmSync, statSync } from "node:fs";
-import { basename, join } from "node:path";
+import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { homedir } from "node:os";
 import { stepKey, TaskStore, type PlannedStep, type Task } from "./store.js";
 
@@ -18,25 +18,121 @@ export interface HookInput {
   task_id?: string;
   task_subject?: string;
   tool_name?: string;
-  tool_input?: { todos?: { content?: string; status?: string }[] };
+  tool_input?: { todos?: { content?: string; status?: string }[]; taskId?: string; task_id?: string; status?: string };
   reason?: string;
 }
 
 /** The session id is hashed so raw Claude Code ids never land in the task folder. */
 export const sessionKey = (id: string) => createHash("sha256").update(id).digest("base64url").slice(0, 16);
 
+export const HOOK_COMMAND = "task-eta-mcp hook";
+
+/**
+ * Claude Code leaves its task tools out on newer models unless this is set, and without
+ * them there are no task events for the hooks to follow.
+ */
+export const ENABLE_TASKS_ENV = "CLAUDE_CODE_ENABLE_TODO_TOOLS";
+
+/** Added to Claude's context when a session starts, so it actually uses the task list. */
+export const SESSION_CONTEXT =
+  "Progress tracking (task-eta) is on. For work with 3 or more steps, first create one task per step with TaskCreate, then mark each completed with TaskUpdate as soon as it's done. Keep the list current if the plan changes.";
+
 /** Settings to add to ~/.claude/settings.json (or a project's .claude/settings.json). */
-export function hooksConfig(command = "task-eta-mcp hook") {
+export function hooksConfig(command = HOOK_COMMAND) {
   const run = [{ type: "command", command, timeout: 10 }];
   return {
+    env: { [ENABLE_TASKS_ENV]: "1" },
     hooks: {
+      SessionStart: [{ hooks: run }],
       TaskCreated: [{ hooks: run }],
       TaskCompleted: [{ hooks: run }],
-      PostToolUse: [{ matcher: "TodoWrite", hooks: run }],
+      PostToolUse: [{ matcher: "TodoWrite|TaskUpdate", hooks: run }],
       Stop: [{ hooks: run }],
       SessionEnd: [{ hooks: run }],
     },
   };
+}
+
+type HookGroup = { matcher?: string; hooks?: { type?: string; command?: string }[] };
+type Settings = { env?: Record<string, string>; hooks?: Record<string, HookGroup[]>; [k: string]: unknown };
+
+const isOurs = (h: { command?: string }) => typeof h.command === "string" && /task-eta-mcp(@[\w.-]+)?\s+hook\b|dist\/index\.js\s+hook\b/.test(h.command);
+
+/** Removes task-eta's hook entries from settings, leaving everything else as it was. Returns how many. */
+function stripOurs(settings: Settings): number {
+  let n = 0;
+  for (const [event, groups] of Object.entries(settings.hooks ?? {})) {
+    if (!Array.isArray(groups)) continue;
+    const kept: HookGroup[] = [];
+    for (const g of groups) {
+      const before = g.hooks?.length ?? 0;
+      const hooks = (g.hooks ?? []).filter((h) => !isOurs(h));
+      n += before - hooks.length;
+      if (hooks.length) kept.push({ ...g, hooks });
+    }
+    if (kept.length) settings.hooks![event] = kept;
+    else delete settings.hooks![event];
+  }
+  if (settings.hooks && !Object.keys(settings.hooks).length) delete settings.hooks;
+  return n;
+}
+
+function readSettings(file: string): Settings {
+  if (!existsSync(file)) return {};
+  const text = readFileSync(file, "utf8");
+  if (!text.trim()) return {};
+  try {
+    const data = JSON.parse(text);
+    if (data && typeof data === "object" && !Array.isArray(data)) return data;
+  } catch {
+    // fall through
+  }
+  throw new Error(`${file} isn't valid JSON, so it was left unchanged. Fix it (or move it away) and try again.`);
+}
+
+function writeSettings(file: string, settings: Settings) {
+  mkdirSync(dirname(file), { recursive: true });
+  if (existsSync(file)) copyFileSync(file, `${file}.bak`);
+  const tmp = `${file}.${process.pid}.tmp`;
+  writeFileSync(tmp, JSON.stringify(settings, null, 2) + "\n");
+  renameSync(tmp, file);
+}
+
+/**
+ * Adds (or updates) task-eta's hooks in a Claude Code settings file. Other settings and
+ * hooks are kept, the old file is saved as .bak, and running it again changes nothing.
+ */
+export function installHooks(file: string, command = HOOK_COMMAND): string[] {
+  const settings = readSettings(file);
+  const replaced = stripOurs(settings);
+  const cfg = hooksConfig(command);
+  settings.hooks ??= {};
+  for (const [event, groups] of Object.entries(cfg.hooks)) settings.hooks[event] = [...(settings.hooks[event] ?? []), ...groups];
+  const notes: string[] = [];
+  settings.env ??= {};
+  if (settings.env[ENABLE_TASKS_ENV] === undefined) {
+    settings.env[ENABLE_TASKS_ENV] = "1";
+    notes.push(`Turned on Claude Code's task list (${ENABLE_TASKS_ENV}=1); newer models leave it off by default.`);
+  } else if (settings.env[ENABLE_TASKS_ENV] !== "1") {
+    notes.push(`${ENABLE_TASKS_ENV} is set to "${settings.env[ENABLE_TASKS_ENV]}" here, so on newer models Claude has no task list to track. Set it to "1" to use the hooks.`);
+  }
+  writeSettings(file, settings);
+  return [`${replaced ? "Updated" : "Added"} task-eta hooks in ${file}`, ...notes];
+}
+
+/** Removes task-eta's hooks (and the task-list switch it added) from a settings file. */
+export function uninstallHooks(file: string): string[] {
+  const settings = readSettings(file);
+  const n = stripOurs(settings);
+  let envRemoved = false;
+  if (n && settings.env?.[ENABLE_TASKS_ENV] === "1") {
+    delete settings.env[ENABLE_TASKS_ENV];
+    if (!Object.keys(settings.env).length) delete settings.env;
+    envRemoved = true;
+  }
+  if (!n) return [`No task-eta hooks found in ${file}`];
+  writeSettings(file, settings);
+  return [`Removed ${n} task-eta hook${n === 1 ? "" : "s"} from ${file}`, ...(envRemoved ? [`Also removed ${ENABLE_TASKS_ENV}.`] : [])];
 }
 
 /**
@@ -63,6 +159,9 @@ export function handleHook(input: HookInput, opts: { dir?: string } = {}): strin
     const indexOf = (t: Task, ref: string) => t.steps.findIndex((s) => s.ref === ref);
 
     switch (event) {
+      case "SessionStart":
+        // The command prints SESSION_CONTEXT; Claude Code adds it to Claude's context.
+        return "context added";
       case "TaskCreated": {
         if (!input.task_id || !input.task_subject) return "ignored: no task";
         const step: PlannedStep = { title: input.task_subject, ref: `task:${input.task_id}` };
@@ -81,7 +180,17 @@ export function handleHook(input: HookInput, opts: { dir?: string } = {}): strin
         return `completed step ${i + 1}`;
       }
       case "PostToolUse": {
-        // Older Claude Code versions (and sessions without the Task tools) keep a todo list instead.
+        if (input.tool_name === "TaskUpdate") {
+          // A deleted task is dropped from the plan, so it shouldn't keep the task open.
+          const id = input.tool_input?.taskId ?? input.tool_input?.task_id;
+          if (input.tool_input?.status !== "deleted" || !id) return "ignored: not a deletion";
+          const t = current();
+          const i = t ? indexOf(t, `task:${id}`) : -1;
+          if (!t || i < 0 || t.steps[i].status !== "pending") return "ignored: unknown or finished step";
+          store.completeStep(t.id, { step: i + 1, skip: true, note: "deleted" });
+          return `skipped step ${i + 1}`;
+        }
+        // Sessions with CLAUDE_CODE_ENABLE_TASKS=0 (and older versions) keep a todo list instead.
         if (input.tool_name !== "TodoWrite") return "ignored: other tool";
         const todos = (input.tool_input?.todos ?? []).filter((x) => x?.content?.trim());
         if (!todos.length) return "ignored: empty list";

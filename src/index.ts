@@ -7,7 +7,8 @@ import { serveStdio } from "@modelcontextprotocol/server/stdio";
 import { hostHeaderValidation, localhostHostValidation, toNodeHandler } from "@modelcontextprotocol/node";
 import { createServer, NAME, VERSION } from "./server.js";
 import { accuracyReport, TaskStore } from "./store.js";
-import { handleHook, hooksConfig } from "./hooks.js";
+import { handleHook, hooksConfig, installHooks, SESSION_CONTEXT, uninstallHooks } from "./hooks.js";
+import { join } from "node:path";
 import { handleDashboard } from "./web.js";
 
 const HELP = `${NAME} ${VERSION} — an MCP server that shows how long an AI task will take.
@@ -18,7 +19,10 @@ Usage:
                                Also serves a live dashboard at http://127.0.0.1:4545
   task-eta-mcp --http          Remote mode (Streamable HTTP at /mcp), for ChatGPT and claude.ai
   task-eta-mcp stats           How accurate past estimates were
-  task-eta-mcp hooks-config    Print Claude Code hook settings (track progress without tool calls)
+  task-eta-mcp hooks-install   Track Claude Code's own task list (adds hooks to ~/.claude/settings.json;
+                               --project: ./.claude/settings.json instead)
+  task-eta-mcp hooks-uninstall Remove those hooks
+  task-eta-mcp hooks-config    Print the hook settings instead of installing them
   task-eta-mcp hook            Run by Claude Code for each hook event (reads the event from stdin)
 
 Options:
@@ -38,6 +42,7 @@ const { values, positionals } = parseArgs({
     host: { type: "string", default: "127.0.0.1" },
     "no-dashboard": { type: "boolean", default: false },
     "public-url": { type: "string" },
+    project: { type: "boolean", default: false },
     help: { type: "boolean", short: "h", default: false },
   },
   strict: true,
@@ -58,13 +63,31 @@ if (positionals[0] === "hook") {
   process.stdin.on("data", (c) => (raw += c));
   process.stdin.on("end", () => {
     try {
-      const result = handleHook(JSON.parse(raw || "{}"));
+      const input = JSON.parse(raw || "{}");
+      const result = handleHook(input);
+      // SessionStart is the one event whose plain stdout Claude Code adds to Claude's context.
+      if (input.hook_event_name === "SessionStart") process.stdout.write(SESSION_CONTEXT + "\n");
       if (process.env.TASK_ETA_DEBUG) log(result);
     } catch (e) {
       log(`hook: ${(e as Error).message}`);
     }
     process.exit(0);
   });
+} else if (positionals[0] === "hooks-install" || positionals[0] === "hooks-uninstall") {
+  const file = values.project ? join(process.cwd(), ".claude", "settings.json") : join(homedir(), ".claude", "settings.json");
+  try {
+    const lines = positionals[0] === "hooks-install" ? installHooks(file) : uninstallHooks(file);
+    process.stdout.write(lines.join("\n") + "\n");
+    if (positionals[0] === "hooks-install")
+      process.stdout.write(
+        "\nNext: restart Claude Code, and keep the dashboard open with `task-eta-mcp dashboard`.\n" +
+          "If task-eta is also added to Claude Code as an MCP server, remove it so tasks aren't shown twice:\n" +
+          "  claude mcp remove task-eta --scope user\n",
+      );
+  } catch (e) {
+    process.stderr.write(`${(e as Error).message}\n`);
+    process.exit(1);
+  }
 } else if (positionals[0] === "hooks-config") {
   process.stdout.write(JSON.stringify(hooksConfig(), null, 2) + "\n");
 } else if (positionals[0] === "stats") {

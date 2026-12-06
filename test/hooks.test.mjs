@@ -5,7 +5,9 @@ import { mkdtempSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
-import { handleHook, sessionKey, HOOK_SOURCE, hooksConfig } from "../dist/hooks.js";
+import { handleHook, sessionKey, HOOK_SOURCE, hooksConfig, installHooks, uninstallHooks, SESSION_CONTEXT, ENABLE_TASKS_ENV } from "../dist/hooks.js";
+import { writeFileSync, readFileSync, existsSync } from "node:fs";
+import { planned, rangeText, sourceLabel, statusLine } from "../dist/format.js";
 import { Accuracy, accuracyReport, TaskStore } from "../dist/store.js";
 
 const entry = new URL("../dist/index.js", import.meta.url).pathname;
@@ -94,10 +96,97 @@ test("tasks created in parallel land in one task", async () => {
   assert.equal(bad, 0);
 });
 
-test("hooks-config lists every event the adapter handles", () => {
+test("hooks-config lists every event the adapter handles, and turns the task list on", () => {
   const cfg = hooksConfig();
-  assert.deepEqual(Object.keys(cfg.hooks).sort(), ["PostToolUse", "SessionEnd", "Stop", "TaskCompleted", "TaskCreated"]);
-  assert.equal(cfg.hooks.PostToolUse[0].matcher, "TodoWrite");
+  assert.deepEqual(Object.keys(cfg.hooks).sort(), ["PostToolUse", "SessionEnd", "SessionStart", "Stop", "TaskCompleted", "TaskCreated"]);
+  assert.equal(cfg.hooks.PostToolUse[0].matcher, "TodoWrite|TaskUpdate");
+  assert.equal(cfg.env[ENABLE_TASKS_ENV], "1");
+});
+
+test("a deleted Claude Code task is skipped, so the task can still finish", () => {
+  const dir = fresh();
+  const h = (e) => handleHook(e, { dir });
+  h(ev("d", "TaskCreated", { task_id: "1", task_subject: "Keep" }));
+  h(ev("d", "TaskCreated", { task_id: "2", task_subject: "Drop" }));
+  assert.equal(h(ev("d", "PostToolUse", { tool_name: "TaskUpdate", tool_input: { taskId: "2", status: "in_progress" } })), "ignored: not a deletion");
+  assert.equal(h(ev("d", "PostToolUse", { tool_name: "TaskUpdate", tool_input: { taskId: "2", status: "deleted" } })), "skipped step 2");
+  h(ev("d", "TaskCompleted", { task_id: "1" }));
+  assert.match(h(ev("d", "Stop")), /^finished /);
+  const [t] = tasksIn(dir);
+  assert.deepEqual(t.steps.map((s) => [s.status, s.note]), [["done", undefined], ["skipped", "deleted"]]);
+});
+
+test("SessionStart gives Claude the tracking instruction on stdout", async () => {
+  const dir = fresh();
+  const out = await new Promise((resolve) => {
+    const p = spawn(process.execPath, [entry, "hook"], { env: { ...process.env, TASK_ETA_DIR: dir } });
+    let o = "";
+    p.stdout.on("data", (d) => (o += d));
+    p.on("exit", () => resolve(o));
+    p.stdin.end(JSON.stringify(ev("s", "SessionStart", { source: "startup" })));
+  });
+  assert.equal(out.trim(), SESSION_CONTEXT);
+  assert.match(SESSION_CONTEXT, /TaskCreate/);
+  assert.ok(SESSION_CONTEXT.length < 300, "keep the per-session context small");
+});
+
+test("hooks-install merges into existing settings, upgrades old entries, and uninstalls cleanly", () => {
+  const dir = fresh();
+  const file = join(dir, ".claude", "settings.json");
+  // No file yet.
+  assert.match(installHooks(file)[0], /^Added/);
+  // Existing settings: a user hook, an unrelated env var, and a 1.4.0-style task-eta entry.
+  writeFileSync(file, JSON.stringify({
+    model: "opus",
+    env: { FOO: "bar" },
+    hooks: {
+      PostToolUse: [
+        { matcher: "Edit|Write", hooks: [{ type: "command", command: "npx prettier --write" }] },
+        { matcher: "TodoWrite", hooks: [{ type: "command", command: "task-eta-mcp hook", timeout: 10 }] },
+      ],
+      Stop: [{ hooks: [{ type: "command", command: "task-eta-mcp hook" }] }],
+    },
+  }));
+  const msgs = installHooks(file);
+  assert.match(msgs[0], /^Updated/);
+  const once = readFileSync(file, "utf8");
+  installHooks(file);
+  assert.equal(readFileSync(file, "utf8"), once, "running it twice changes nothing");
+  const s = JSON.parse(once);
+  assert.equal(s.model, "opus");
+  assert.equal(s.env.FOO, "bar");
+  assert.equal(s.env[ENABLE_TASKS_ENV], "1");
+  assert.deepEqual(s.hooks.PostToolUse.map((g) => g.matcher), ["Edit|Write", "TodoWrite|TaskUpdate"], "old matcher replaced, user hook kept");
+  assert.equal(s.hooks.Stop.length, 1);
+  assert.ok(existsSync(file + ".bak"));
+
+  // A user's own choice for the switch is respected, with a warning.
+  writeFileSync(file, JSON.stringify({ env: { [ENABLE_TASKS_ENV]: "0" } }));
+  assert.match(installHooks(file).join(" "), /set to "0"/);
+  assert.equal(JSON.parse(readFileSync(file, "utf8")).env[ENABLE_TASKS_ENV], "0");
+
+  writeFileSync(file, once);
+  assert.match(uninstallHooks(file)[0], /^Removed 6 task-eta hooks/);
+  const after = JSON.parse(readFileSync(file, "utf8"));
+  assert.deepEqual(after.hooks, { PostToolUse: [{ matcher: "Edit|Write", hooks: [{ type: "command", command: "npx prettier --write" }] }] });
+  assert.deepEqual(after.env, { FOO: "bar" });
+  assert.match(uninstallHooks(file)[0], /^No task-eta hooks/);
+
+  // Broken JSON is never overwritten.
+  writeFileSync(file, "{ not json");
+  assert.throws(() => installHooks(file), /isn't valid JSON/);
+  assert.equal(readFileSync(file, "utf8"), "{ not json");
+});
+
+test("display helpers: skipped steps leave the total, ranges, app names", () => {
+  assert.equal(planned({ total: 5, skipped: 1 }), 4);
+  assert.equal(rangeText(0, 29_000), "up to 29s");
+  assert.equal(rangeText(5_000, 29_000), "likely 5s–29s");
+  assert.equal(sourceLabel("local-agent-mode-task-eta"), "Claude");
+  assert.equal(sourceLabel(HOOK_SOURCE), "Claude Code (hooks)");
+  assert.equal(sourceLabel("claude-code"), "Claude Code");
+  const line = statusLine({ elapsedMs: 9000, done: 2, total: 5, skipped: 1, status: "running", left: 2, remainingMs: 4000, basis: "measured", stalled: false, idleMs: 0, now: 0 });
+  assert.match(line, /2\/4 steps/);
 });
 
 test("estimates are recorded and scored when a task finishes", () => {

@@ -1,4 +1,4 @@
-import { formatDuration, remainingText, SIZE_WEIGHT, sourceLabel, type Snapshot, type StepView } from "../src/format.js";
+import { formatDuration, planned, rangeText, remainingText, SIZE_WEIGHT, sourceLabel, type Snapshot, type StepView } from "../src/format.js";
 
 const clock = (t: number) => new Date(t).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
 
@@ -100,9 +100,10 @@ export class TaskView {
     else if (s.basis === "guess") label = "left · initial guess";
     else if (s.basis === "history") label = "left · from past runs";
     else if (s.rangeLowAt !== undefined && s.rangeHighAt !== undefined)
-      label = `left · likely ${formatDuration(Math.max(0, s.rangeLowAt - now))}–${formatDuration(Math.max(0, s.rangeHighAt - now))}`;
+      label = `left · ${rangeText(s.rangeLowAt - now, s.rangeHighAt - now)}`;
     set(".remaining-label", label);
     set(".elapsed", formatDuration(now - s.startedAt));
+    set(".eta-label", remaining !== null && remaining < 0 && s.left > 0 ? "Was due" : "Finish at");
     set(".eta", s.left > 0 && s.etaAt !== null ? clock(s.etaAt - this.skew) : "—");
     const cur = s.steps.find((x) => x.startedAt !== undefined);
     if (cur?.startedAt !== undefined) set(".step.current .dur", `${formatDuration(now - cur.startedAt)} so far`);
@@ -116,7 +117,6 @@ export class TaskView {
     this.el.dataset.status = s.status;
     this.el.toggleAttribute("data-stalled", s.stalled);
     const src = sourceLabel(s.source);
-    const resolved = s.total - s.left;
     const when = running
       ? `started ${clock(s.startedAt)}`
       : `${clock(s.startedAt)}–${clock(s.finishedAt ?? s.startedAt)}`;
@@ -139,14 +139,14 @@ export class TaskView {
           : s.status === "interrupted"
             ? `Interrupted after ${formatDuration(s.elapsedMs)}${why}`
             : "";
-    const stepsText = `${s.done} of ${s.total} steps${s.skipped ? ` · ${s.skipped} skipped` : ""}`;
+    const stepsText = `${s.done} of ${planned(s)} steps${s.skipped ? ` · ${s.skipped} skipped` : ""}`;
 
     // The bar fills by work, not step count, so a large step moves it further.
     const unit = (st: StepView) => SIZE_WEIGHT[st.size ?? "medium"];
     const allUnits = s.steps.reduce((a, st) => a + unit(st), 0) || 1;
     const pctDone = (s.steps.filter((x) => x.status === "done").reduce((a, st) => a + unit(st), 0) / allUnits) * 100;
     const pctSkipped = (s.steps.filter((x) => x.status === "skipped").reduce((a, st) => a + unit(st), 0) / allUnits) * 100;
-    const bar = `<div class="bar" role="progressbar" aria-label="Steps done" aria-valuemin="0" aria-valuemax="${s.total}" aria-valuenow="${s.done}" aria-valuetext="${s.done} of ${s.total} steps done">
+    const bar = `<div class="bar" role="progressbar" aria-label="Steps done" aria-valuemin="0" aria-valuemax="${planned(s)}" aria-valuenow="${s.done}" aria-valuetext="${s.done} of ${planned(s)} steps done">
         <span class="seg done" style="width:${pctDone}%"></span><span class="seg skipped" style="width:${pctSkipped}%"></span></div>`;
 
     const statusIcon = s.status === "done" ? ICONS.done : s.status === "running" ? ICONS.current : ICONS.stopped;
@@ -167,8 +167,8 @@ export class TaskView {
           <div><div class="remaining" aria-hidden="true"></div><div class="remaining-label" aria-hidden="true"></div></div>
           <dl class="stats">
             <div><dt>Elapsed</dt><dd class="elapsed"></dd></div>
-            <div><dt>Steps</dt><dd>${resolved} of ${s.total}</dd></div>
-            <div><dt>Finish at</dt><dd class="eta"></dd></div>
+            <div><dt>Steps</dt><dd>${s.done} of ${planned(s)}</dd></div>
+            <div><dt class="eta-label">Finish at</dt><dd class="eta"></dd></div>
           </dl>
         </div>
         ${bar}${steps}
@@ -204,7 +204,7 @@ export class TaskView {
 
     // Announce step changes to screen readers (not every second).
     const live = this.el.querySelector("[aria-live]");
-    const msg = `${s.title}: ${resolved} of ${s.total} steps done. ${remainingText(s)}.`;
+    const msg = `${s.title}: ${s.done} of ${planned(s)} steps done. ${remainingText(s)}.`;
     if (live && msg !== this.announced) {
       this.announced = msg;
       live.textContent = msg;
@@ -232,7 +232,7 @@ export const STYLES = `
 * { box-sizing: border-box; }
 body { margin: 0; font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; color: var(--fg); background: transparent; -webkit-font-smoothing: antialiased; }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
-.task { background: var(--bg); border: 1px solid var(--line); border-radius: 14px; }
+.task { min-width: 0; background: var(--bg); border: 1px solid var(--line); border-radius: 14px; }
 .card { padding: 18px 20px; }
 header { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
 .heading { min-width: 0; }
