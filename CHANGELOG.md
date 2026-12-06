@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.4.2
+- **Parallel steps (subagents).** `complete_step` takes `start: [step numbers]` for steps that begin now. The card shows "N steps running at once" with a timer on each, the estimate waits for the slowest running step instead of adding them all up, and **No updates** appears only after 30 minutes of silence, since subagents often report nothing for a long time. Costs about 60 more tokens of tool definitions than 1.4.1 (≈740).
+- **Learning from honest step times.** A step with a start time is timed from that start. Steps ticked off in a quick burst after a long wait (parallel work, or a list completed at the end of a turn) are learned together as a rate per unit of work, not as "18 minutes for the first, 0s for the rest".
+- **Claude Code hooks:** a task marked *in progress* starts its step, so step times are exact and subagents working at once show as running together.
+- **Older dashboard servers.** Every dashboard response names its task-eta version. A newer task-eta asks an older one (1.4.2 or later) to hand over the dashboard port, and the page shows a note with the fix when an older version is still answering.
+- `npm publish` now builds and runs the tests first (`prepublishOnly`). `--help` lists the environment variables. README: the 30-minute **No updates** cases, and an accurate list of the hooks.
+
 ## 1.4.1
 - **Claude Code hooks now see Claude's task list on newer models.** Claude Code leaves its task tools out by default on newer models, so in 1.4.0 the hooks often had nothing to follow. `task-eta-mcp hooks-install` turns them on (`CLAUDE_CODE_ENABLE_TODO_TOOLS=1`), adds a one-line reminder at session start asking Claude to keep a task list for multi-step work, and installs the hooks into `~/.claude/settings.json` (or `--project`), keeping other settings and saving a `.bak`. `hooks-uninstall` removes them.
 - Hooks: a task Claude deletes is shown as skipped, so it no longer keeps the task open.

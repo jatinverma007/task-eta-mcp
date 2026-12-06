@@ -5,7 +5,8 @@ import { z } from "zod";
 import { AmbiguousTaskError, type TaskStore } from "./store.js";
 
 export const NAME = "task-eta";
-export const VERSION = "1.4.1";
+export { VERSION } from "./version.js";
+import { VERSION } from "./version.js";
 const WIDGET_URI = "ui://task-eta/progress-v1.html";
 /** Where the full task snapshot goes in tool results (for the in-chat card, not the model). */
 export const SNAPSHOT_META = "task-eta/snapshot";
@@ -15,6 +16,7 @@ export const INSTRUCTIONS = `task-eta shows the user an ETA for multi-step work 
 1. start_task with a title and planned steps. Size steps: small, medium (default), large (builds, test runs).
 2. After each step, complete_step with the task_id. Always pass task_id.
 3. Plan changed? add_steps, or complete_step with skipped=true, on the same task. Don't start a second task for the same work.
+Launching subagents? complete_step with start=[their step numbers], then complete each as it returns.
 4. When done, finish_task (outcome "cancelled" if stopped early).
 Lost the task_id? get_progress with no id lists running tasks.`;
 
@@ -51,7 +53,8 @@ export function createServer({ store, dashboardUrl }: ServerOptions): McpServer 
   const reply = (task: ReturnType<TaskStore["get"]>, extra?: string) => {
     const snap = store.view(task);
     const parts = [snap.statusLine.replace(/^⏱ /, "")];
-    if (snap.status === "running" && snap.currentStep) parts.push(`next: ${snap.currentStep}`);
+    if (snap.status === "running" && snap.parallel) parts.push(`${snap.parallel} steps running at once`);
+    else if (snap.status === "running" && snap.currentStep) parts.push(`next: ${snap.currentStep}`);
     if (extra) parts.unshift(extra);
     return { content: [{ type: "text" as const, text: parts.join(" · ") }], _meta: { [SNAPSHOT_META]: snap } };
   };
@@ -101,12 +104,16 @@ export function createServer({ store, dashboardUrl }: ServerOptions): McpServer 
         step: z.number().int().positive().optional().describe("1-based; default next."),
         note: z.string().optional(),
         skipped: z.boolean().optional(),
+        start: z.array(z.number().int().min(1)).max(100).optional().describe("Steps starting now (subagents)"),
       }),
       annotations: writes,
     },
-    async ({ task_id, step, note, skipped }) => {
+    async ({ task_id, step, note, skipped, start }) => {
       try {
-        return reply(store.completeStep(task_id, { step, note, skip: skipped }));
+        // Check the steps to start first, so a bad number changes nothing.
+        if (start?.length) store.checkStartable(task_id, start);
+        const task = store.completeStep(task_id, { step, note, skip: skipped });
+        return reply(start?.length ? store.startSteps(task.id, start) : task);
       } catch (e) {
         return fail(e);
       }

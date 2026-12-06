@@ -108,7 +108,7 @@ test("a deleted Claude Code task is skipped, so the task can still finish", () =
   const h = (e) => handleHook(e, { dir });
   h(ev("d", "TaskCreated", { task_id: "1", task_subject: "Keep" }));
   h(ev("d", "TaskCreated", { task_id: "2", task_subject: "Drop" }));
-  assert.equal(h(ev("d", "PostToolUse", { tool_name: "TaskUpdate", tool_input: { taskId: "2", status: "in_progress" } })), "ignored: not a deletion");
+  assert.equal(h(ev("d", "PostToolUse", { tool_name: "TaskUpdate", tool_input: { taskId: "2", status: "completed" } })), "ignored: no status change we track");
   assert.equal(h(ev("d", "PostToolUse", { tool_name: "TaskUpdate", tool_input: { taskId: "2", status: "deleted" } })), "skipped step 2");
   h(ev("d", "TaskCompleted", { task_id: "1" }));
   assert.match(h(ev("d", "Stop")), /^finished /);

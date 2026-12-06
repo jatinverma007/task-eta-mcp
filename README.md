@@ -39,7 +39,7 @@ The AI calls these tools while it works:
 | Tool | When the AI calls it |
 |---|---|
 | `start_task` | Before starting: a title, the planned steps (each optionally sized small / medium / large), and an optional rough guess in minutes |
-| `complete_step` | After finishing each step (optionally with a note, or `skipped: true`) |
+| `complete_step` | After finishing each step (optionally with a note, or `skipped: true`). With `start: [4, 5, 6]` it also marks steps that begin now, such as subagents launched in parallel |
 | `add_steps` | When the work turns out bigger than planned |
 | `get_progress` | When you ask "how long is left?" |
 | `finish_task` | At the end (`outcome: "cancelled"` if it stopped early) |
@@ -56,6 +56,8 @@ The AI calls these tools while it works:
 
 Steps given as plain text count as medium, so plans without sizes work as before.
 
+**Parallel work:** when the AI launches several steps at once (subagents, one per module, say), it passes their numbers in `start`. The card then shows "4 steps running at once" with a timer on each, the estimate assumes they finish together (when the slowest one should), and it waits longer before showing **No updates**, since subagents often report nothing for a while. Steps the AI ticks off in a quick burst after a long wait are learned as one block of work, so past runs don't teach it that one module takes 18 minutes and the rest none.
+
 **It learns from past runs, per project.** Every finished step's time is saved on your computer under the folder the AI app was started in. Next time, the estimate starts from how fast work usually goes in that project instead of "Estimating…", and a step done at least twice before ("Build and run tests") uses its usual time. As real steps finish, the current run takes over. Apps that don't start in a project folder (like Claude Desktop) share one general history. If the AI gave a rough guess up front, it's only used when there's no history yet. If a step runs long, the view shows how far over the estimate it is. The progress bar fills by work done, not step count.
 
 It's an estimate, not a promise: it's rough after the first step, gets better as more steps finish, and depends on the AI sizing steps honestly.
@@ -66,7 +68,7 @@ It's an estimate, not a promise: it's rough after the first step, gets better as
 |---|---|
 | Several chats share one server (Claude Desktop runs one for all chats) | Calls without `task_id` are refused when more than one task is running, with a list of running tasks and their ids. It never guesses. |
 | Model switched mid-task, or the AI lost the id | `get_progress` with no id lists running tasks so the AI can continue the right one. Starting the same plan again within 10 minutes continues the existing task instead of creating a duplicate. |
-| You press Stop, or the AI stops reporting | After much longer than the current step should take (at least 15 min) the card shows **No updates** instead of a countdown. After 2 hours idle it shows **Interrupted**. You can also close it yourself with **Mark done** or **Stop** on the dashboard. |
+| You press Stop, or the AI stops reporting | After much longer than the current step should take (at least 15 min; 30 min while the first step runs or while several steps run at once) the card shows **No updates** instead of a countdown. After 2 hours idle it shows **Interrupted**. You can also close it yourself with **Mark done** or **Stop** on the dashboard. |
 | The AI changed its plan and started a new task instead of updating the old one | Once the old task has had no progress for 10 minutes and the same app has started a newer task, the old one is shown as **Interrupted (replaced by a newer task)**. Worth a look: the new plan may have dropped some of the original steps. |
 | The app closes or the server process exits | The task shows **Interrupted (the app closed)** straight away. |
 | All steps done but `finish_task` never called | Shown as **Done** after 2 minutes. |
@@ -132,7 +134,7 @@ Then restart Claude Code. `hooks-install` keeps your other settings and hooks, s
 What `hooks-install` sets up:
 - **Claude Code's task list is turned on** (`CLAUDE_CODE_ENABLE_TODO_TOOLS=1`). On models newer than Opus 4.7, Sonnet 4.6 and Haiku 4.5, Claude Code [leaves the task tools out by default](https://code.claude.com/docs/en/tools-reference#task-tool-availability), and Claude keeps its plan in its head. Without the task list there's nothing for the hooks to follow. If you've set this variable to something else yourself, it's left alone.
 - **A one-line reminder when a session starts**, asking Claude to create a task per step for work with 3 or more steps and to complete them as it goes.
-- **Hooks** on `TaskCreated`, `TaskCompleted`, `TaskUpdate` (deleted tasks are shown as skipped), `TodoWrite` (sessions with `CLAUDE_CODE_ENABLE_TASKS=0`), `Stop` and `SessionEnd`.
+- **Hooks** on the `TaskCreated`, `TaskCompleted`, `Stop` and `SessionEnd` events, plus one `PostToolUse` hook that watches two tools: `TaskUpdate` (a task marked in progress starts its step; a deleted one is shown as skipped) and `TodoWrite` (sessions with `CLAUDE_CODE_ENABLE_TASKS=0`).
 
 What you'll see:
 - Claude's tasks in a session become one task-eta task called "Claude Code in *your folder*".
@@ -272,6 +274,7 @@ Over 2/3 done        20            ±11%      17 of 20     about right
 | The AI never starts a timer | Ask for it: *"Use task-eta to track this"*, or add the instruction above. |
 | "N tasks are running, so pass task_id" | Expected when several chats share one server (Claude Desktop): the AI should retry with the task_id it was given. |
 | Hooks: nothing shows up | Check that Claude actually made a task list: tracked work shows TaskCreate calls in the terminal; a plan written as plain text isn't tracked. Then type `/hooks` in Claude Code to see the task-eta entries, and make sure `task-eta-mcp` runs from your terminal (`npm install -g task-eta-mcp@latest`). Run `task-eta-mcp hooks-install` again, then restart Claude Code. For details, start Claude Code with `TASK_ETA_DEBUG=1`. |
+| The dashboard shows a yellow note about an **older task-eta** | Another session started an older task-eta, and it still answers on port 4545 with the code it started with. From 1.4.2 on, a newer version takes the port over by itself; an older one has to be stopped: `lsof -nP -iTCP:4545 -sTCP:LISTEN`, then `kill <PID>`. |
 | A task is stuck on **No updates** | The AI stopped reporting. Use **Mark done** or **Stop** on the dashboard, or ask the AI to call `finish_task`. |
 | "403 Forbidden" through a tunnel | Start task-eta with `--public-url` set to the tunnel's https address. |
 
@@ -279,7 +282,7 @@ Over 2/3 done        20            ±11%      17 of 20     about right
 
 - **Local mode** saves task titles, step names and notes as JSON files in `~/.task-eta/tasks` on your computer, and serves the dashboard only to your own machine. Nothing is sent anywhere else. Tasks older than 24 hours are deleted. Step titles and times (not notes) are also kept in `~/.task-eta/tasks/.history.json`, the last 300 per project, to learn how long work takes. Delete that file to reset the learning. Scores of past estimates (times and errors, no titles) are kept in `~/.task-eta/tasks/.accuracy.json`, the last 500 tasks. With hooks, the Claude Code session id is stored only as a hash.
 - **Remote mode** keeps tasks in the server's memory only; see the note above about links.
-- **Cost:** with [hooks](#claude-code-without-tool-calls-hooks), no task-eta tools are added and the AI makes no task-eta calls (Claude Code's own task tools and a one-line reminder take some context). With the MCP server, about 680 tokens of tool definitions per request while task-eta is installed, and about 25–40 tokens per tool call. A typical 8-step task uses roughly 260 tokens of replies. The full task data for the in-chat card is sent in `_meta`, which apps give to their UI, not to the model.
+- **Cost:** with [hooks](#claude-code-without-tool-calls-hooks), no task-eta tools are added and the AI makes no task-eta calls (Claude Code's own task tools and a one-line reminder take some context). With the MCP server, about 740 tokens of tool definitions per request while task-eta is installed, and about 25–40 tokens per tool call. A typical 8-step task uses roughly 260 tokens of replies. The full task data for the in-chat card is sent in `_meta`, which apps give to their UI, not to the model.
 
 ## Uninstall
 

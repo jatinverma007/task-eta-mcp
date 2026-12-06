@@ -9,7 +9,8 @@ import { createServer, NAME, VERSION } from "./server.js";
 import { accuracyReport, TaskStore } from "./store.js";
 import { handleHook, hooksConfig, installHooks, SESSION_CONTEXT, uninstallHooks } from "./hooks.js";
 import { join } from "node:path";
-import { handleDashboard } from "./web.js";
+import { compareVersions, handleDashboard, VERSION_HEADER } from "./web.js";
+import { request as httpRequest } from "node:http";
 
 const HELP = `${NAME} ${VERSION} — an MCP server that shows how long an AI task will take.
 
@@ -32,6 +33,11 @@ Options:
   --no-dashboard     Local mode: don't start the dashboard
   --public-url <u>   Remote mode: public base URL used in task links (env PUBLIC_URL)
   -h, --help         Show this help
+
+Environment:
+  TASK_ETA_DIR       Where tasks are saved (default ~/.task-eta/tasks)
+  TASK_ETA_DASHBOARD Set to 0 for the same as --no-dashboard
+  TASK_ETA_DEBUG     Set to 1 to log what each hook event changed (hook command)
 `;
 
 const { values, positionals } = parseArgs({
@@ -49,6 +55,35 @@ const { values, positionals } = parseArgs({
 });
 
 const log = (msg: string) => process.stderr.write(`[${NAME}] ${msg}\n`);
+
+/** The task-eta version serving the dashboard port: "" for versions before 1.4.2, null if it isn't task-eta. */
+function holderVersion(host: string, port: number): Promise<string | null> {
+  return new Promise((resolve) => {
+    const req = httpRequest({ host, port, path: "/healthz", timeout: 1500 }, (res) => {
+      res.resume();
+      const v = res.headers[VERSION_HEADER];
+      resolve(res.statusCode === 200 ? (typeof v === "string" ? v : "") : null);
+    });
+    req.on("error", () => resolve(null));
+    req.on("timeout", () => req.destroy());
+    req.end();
+  });
+}
+
+function askHandover(host: string, port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const req = httpRequest({ host, port, path: "/api/handover", method: "POST", timeout: 1500, headers: { "x-task-eta": "1", [VERSION_HEADER]: VERSION } }, (res) => {
+      res.resume();
+      resolve(res.statusCode === 200);
+    });
+    req.on("error", () => resolve(false));
+    req.on("timeout", () => req.destroy());
+    req.end();
+  });
+}
+
+const oldHolderHelp = (port: number) =>
+  `\nIt's an older task-eta (before 1.4.2). To switch to this version, stop it:\n  lsof -nP -iTCP:${port} -sTCP:LISTEN   # note the PID\n  kill <PID>\n`;
 const isLoopback = (h: string) => ["127.0.0.1", "localhost", "::1"].includes(h);
 
 if (values.help) {
@@ -101,11 +136,25 @@ if (positionals[0] === "hook") {
   const validateHost = isLoopback(host) ? localhostHostValidation() : null;
   const server = createHttpServer((req, res) => {
     if (validateHost && !validateHost(req, res)) return;
-    if (!handleDashboard(req, res, store, true)) res.writeHead(404).end("Not found");
+    const onHandover = () => {
+      process.stdout.write("A newer task-eta took over the dashboard. Stopping this one.\n");
+      server.close();
+      server.closeAllConnections();
+      setTimeout(() => process.exit(0), 100);
+    };
+    if (!handleDashboard(req, res, store, true, { onHandover })) res.writeHead(404).end("Not found");
   });
-  server.once("error", (e: NodeJS.ErrnoException) => {
+  let triedHandover = false;
+  server.on("error", async (e: NodeJS.ErrnoException) => {
     if (e.code === "EADDRINUSE") {
+      const holder = await holderVersion(host, port);
+      if (!triedHandover && holder !== null && compareVersions(holder, VERSION) < 0 && (await askHandover(host, port))) {
+        triedHandover = true;
+        setTimeout(() => server.listen(port, host), 500);
+        return;
+      }
       process.stdout.write(`The dashboard is already running: http://${host}:${port}\n`);
+      if (holder === "") process.stdout.write(oldHolderHelp(port));
       process.exit(0);
     }
     process.stderr.write(`Could not start the dashboard: ${e.message}\n`);
@@ -179,15 +228,33 @@ if (positionals[0] === "hook") {
 function startDashboard(store: TaskStore, port: number, host: string) {
   const validateHost = isLoopback(host) ? localhostHostValidation() : null;
   let server: Server | null = null;
+  let warned = false;
+  const retry = (ms: number) => setTimeout(attempt, ms).unref();
+  // A newer task-eta asked for the port: stop serving, and keep checking in case it goes away.
+  const handOver = () => {
+    const s = server;
+    server = null;
+    s?.close();
+    s?.closeAllConnections?.();
+    log("dashboard handed over to a newer task-eta");
+    retry(15000);
+  };
   const attempt = () => {
     server = createHttpServer((req, res) => {
       if (validateHost && !validateHost(req, res)) return;
-      if (!handleDashboard(req, res, store, true)) res.writeHead(404).end("Not found");
+      if (!handleDashboard(req, res, store, true, { onHandover: handOver })) res.writeHead(404).end("Not found");
     });
-    server.once("error", (e: NodeJS.ErrnoException) => {
+    server.once("error", async (e: NodeJS.ErrnoException) => {
       server = null;
-      if (e.code === "EADDRINUSE") setTimeout(attempt, 15000).unref();
-      else log(`dashboard unavailable: ${e.message}`);
+      if (e.code !== "EADDRINUSE") return log(`dashboard unavailable: ${e.message}`);
+      // Another session serves the dashboard. If it runs an older task-eta, ask it to hand over.
+      const holder = await holderVersion(host, port);
+      if (holder !== null && holder !== "" && compareVersions(holder, VERSION) < 0 && (await askHandover(host, port))) return retry(500);
+      if (holder === "" && !warned) {
+        warned = true;
+        log(`the dashboard on port ${port} is served by a task-eta older than 1.4.2, which can't hand it over.${oldHolderHelp(port).replace(/\n/g, " ")}`);
+      }
+      retry(15000);
     });
     server.listen(port, host, () => log(`live dashboard: http://${host}:${port}`));
     server.unref();

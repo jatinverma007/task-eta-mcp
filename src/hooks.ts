@@ -181,12 +181,19 @@ export function handleHook(input: HookInput, opts: { dir?: string } = {}): strin
       }
       case "PostToolUse": {
         if (input.tool_name === "TaskUpdate") {
-          // A deleted task is dropped from the plan, so it shouldn't keep the task open.
           const id = input.tool_input?.taskId ?? input.tool_input?.task_id;
-          if (input.tool_input?.status !== "deleted" || !id) return "ignored: not a deletion";
+          const status = input.tool_input?.status;
+          if (!id || (status !== "deleted" && status !== "in_progress")) return "ignored: no status change we track";
           const t = current();
           const i = t ? indexOf(t, `task:${id}`) : -1;
           if (!t || i < 0 || t.steps[i].status !== "pending") return "ignored: unknown or finished step";
+          if (status === "in_progress") {
+            // Its real start: exact step times, and subagents working at once show as running together.
+            if (t.steps[i].startedAt !== undefined) return "already started";
+            store.startSteps(t.id, [i + 1]);
+            return `started step ${i + 1}`;
+          }
+          // A deleted task is dropped from the plan, so it shouldn't keep the task open.
           store.completeStep(t.id, { step: i + 1, skip: true, note: "deleted" });
           return `skipped step ${i + 1}`;
         }
@@ -202,6 +209,11 @@ export function handleHook(input: HookInput, opts: { dir?: string } = {}): strin
         else if (missing.length) t = store.addSteps(t.id, missing);
         let n = 0;
         for (const x of todos) {
+          if (x.status === "in_progress") {
+            const i = indexOf(t, ref(x.content!));
+            if (i >= 0 && t.steps[i].status === "pending" && t.steps[i].startedAt === undefined) t = store.startSteps(t.id, [i + 1]);
+            continue;
+          }
           if (x.status !== "completed") continue;
           const i = indexOf(t, ref(x.content!));
           if (i >= 0 && t.steps[i].status === "pending") {

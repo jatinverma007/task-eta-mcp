@@ -18,6 +18,18 @@ export interface Step {
   note?: string;
   /** The app's own id for this step (e.g. a Claude Code task id), when tracked by hooks. */
   ref?: string;
+  /** When the step was said to start (start_steps, or a hook). Steps can run at the same time. */
+  startedAt?: number;
+}
+
+/** A finished step whose time hasn't been learned yet, held back to see whether it was part of a burst. */
+export interface PendingRecord {
+  /** Empty for a burst: only the combined rate is learned, not a time per step title. */
+  title: string;
+  units: number;
+  ms: number;
+  /** When the latest step in it finished. */
+  at: number;
 }
 
 /** What the estimate said at one moment, kept so finished tasks can be scored. */
@@ -48,6 +60,8 @@ export interface Task {
   session?: string;
   /** Estimates made while the task ran (scored when it finishes). */
   predictions?: Prediction[];
+  /** The last finished step's time, not yet learned (see PendingRecord). */
+  pendingRecord?: PendingRecord;
   steps: Step[];
 }
 
@@ -75,6 +89,8 @@ export interface Snapshot {
   total: number;
   /** Steps not yet resolved. */
   left: number;
+  /** Steps marked as running at the same time (start_steps); 0 or 1 means one after another. */
+  parallel: number;
   skipped: number;
   currentStep?: string;
   source?: string;

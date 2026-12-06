@@ -1,6 +1,22 @@
 import { readFileSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { snapshot, type TaskStore } from "./store.js";
+import { VERSION } from "./version.js";
+
+export const VERSION_HEADER = "x-task-eta-version";
+
+/** Compares "1.4.2"-style versions: negative when a is older than b. */
+export function compareVersions(a: string, b: string): number {
+  const pa = a.split(".").map((n) => parseInt(n, 10) || 0);
+  const pb = b.split(".").map((n) => parseInt(n, 10) || 0);
+  for (let i = 0; i < 3; i++) if ((pa[i] ?? 0) !== (pb[i] ?? 0)) return (pa[i] ?? 0) - (pb[i] ?? 0);
+  return 0;
+}
+
+export interface DashboardOptions {
+  /** Called when a newer task-eta asks for the dashboard port; the caller stops serving. */
+  onHandover?: () => void;
+}
 
 let dashboardHtml: string | undefined;
 const page = () => (dashboardHtml ??= readFileSync(new URL("./dashboard.html", import.meta.url), "utf8"));
@@ -13,8 +29,21 @@ const page = () => (dashboardHtml ??= readFileSync(new URL("./dashboard.html", i
  *   GET /api/tasks/<id>
  * Returns false when the path is not a dashboard path.
  */
-export function handleDashboard(req: IncomingMessage, res: ServerResponse, store: TaskStore, listAll: boolean): boolean {
+export function handleDashboard(req: IncomingMessage, res: ServerResponse, store: TaskStore, listAll: boolean, opts: DashboardOptions = {}): boolean {
   const path = new URL(req.url ?? "/", "http://x").pathname;
+  // Lets the page (and a newer task-eta) see which version is serving.
+  res.setHeader(VERSION_HEADER, VERSION);
+  if (req.method === "POST" && path === "/api/handover") {
+    // A newer task-eta on this computer wants the port. Same protection as the other POSTs.
+    const theirs = String(req.headers[VERSION_HEADER] ?? "");
+    if (!listAll || req.headers["x-task-eta"] !== "1" || !opts.onHandover || compareVersions(theirs, VERSION) <= 0) {
+      res.writeHead(409).end();
+      return true;
+    }
+    res.writeHead(200).end();
+    opts.onHandover();
+    return true;
+  }
   if (req.method === "POST" && path === "/api/clear") {
     // The custom header can't be sent cross-site without a CORS preflight, which we never allow.
     if (!listAll || req.headers["x-task-eta"] !== "1") {

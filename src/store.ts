@@ -20,6 +20,10 @@ function toStep(p: PlannedStep): Step {
 export const LIMITS = { maxTasks: 1000, maxSteps: 100, maxText: 200, ttlMs: 24 * 60 * 60 * 1000 };
 
 export const TIMING = {
+  /** Steps finished within this long of each other were ticked off together, not timed one by one. */
+  burstMs: 3000,
+  /** Steps running in parallel (subagents) often report nothing for a long time. */
+  parallelStallMs: 30 * 60 * 1000,
   /** All steps done but finish_task never called: show as done after this long. */
   autoFinishMs: 2 * 60 * 1000,
   /** No update at all for this long: show as interrupted. */
@@ -116,19 +120,23 @@ export function snapshot(
 
   // A step done before in this project ("Build and run tests") uses its usual time.
   const known = (st: Step) => extra.history?.stepMs?.[stepKey(st.title)];
+  const expectOf = (st: Step): number | null => known(st) ?? (perUnit !== null ? perUnit * w(st) : null);
+  // Steps already started (start_steps or a hook) run alongside each other: the group ends
+  // when its slowest step does. Steps not started yet come after, one by one.
+  const runningSteps = task.steps.filter((s) => s.status === "pending" && s.startedAt !== undefined);
+  let runningEnd: number | null = null;
   let expectedLeft: number | null = 0;
   let usedHistory = false;
   for (const st of task.steps) {
     if (st.status !== "pending") continue;
-    const k = known(st);
-    if (k !== undefined) {
-      expectedLeft += k;
-      usedHistory = true;
-    } else if (perUnit !== null) expectedLeft += perUnit * w(st);
-    else {
+    const e = expectOf(st);
+    if (known(st) !== undefined) usedHistory = true;
+    if (e === null) {
       expectedLeft = null;
       break;
     }
+    if (st.startedAt !== undefined) runningEnd = Math.max(runningEnd ?? 0, st.startedAt + e);
+    else expectedLeft += e;
   }
   if (basis === "none" && usedHistory && expectedLeft !== null) basis = "history";
   const avgStepMs = perUnit !== null ? perUnit * SIZE_WEIGHT.medium : null;
@@ -163,19 +171,22 @@ export function snapshot(
     etaAt = lastAt;
     remainingMs = 0;
   } else if (expectedLeft !== null) {
-    etaAt = Math.round(lastAt + expectedLeft);
+    etaAt = Math.round(Math.max(lastAt, runningEnd ?? 0) + expectedLeft);
     remainingMs = etaAt - now;
   }
 
   const elapsedMs = (finishedAt ?? now) - task.startedAt;
-  const currentIdx = status === "running" ? task.steps.findIndex((s) => s.status === "pending") : -1;
-  const current = currentIdx >= 0 ? task.steps[currentIdx].title : undefined;
+  // Without explicit starts, the current step is the first one not finished.
+  const currentIdx = status === "running" && !runningSteps.length ? task.steps.findIndex((s) => s.status === "pending") : -1;
+  const current = currentIdx >= 0 ? task.steps[currentIdx].title : status === "running" ? runningSteps[0]?.title : undefined;
 
   // A step's duration runs from the previous finish (or the task start) to its own finish.
   const durations = new Map<Step, number>();
   let prev = task.startedAt;
+  // A step with its own start time ran from then.
   for (const st of [...finishedSteps].filter((x) => x.status !== "unreached").sort((a, b) => (a.completedAt ?? 0) - (b.completedAt ?? 0))) {
-    durations.set(st, Math.max(0, (st.completedAt ?? prev) - prev));
+    const from = st.startedAt ?? prev;
+    durations.set(st, Math.max(0, (st.completedAt ?? from) - from));
     prev = st.completedAt ?? prev;
   }
 
@@ -198,9 +209,16 @@ export function snapshot(
   // Stalled: running, but silent for far longer than the current step should take.
   let stalled = false;
   if (status === "running" && left > 0) {
-    const cur = task.steps[currentIdx];
-    const expected = cur ? known(cur) ?? (perUnit !== null ? perUnit * w(cur) : null) : null;
-    const limit = expected === null ? TIMING.firstStepStallMs : Math.max(TIMING.minStallMs, TIMING.stallFactor * expected);
+    let limit: number;
+    if (runningSteps.length > 1) {
+      // Parallel work (subagents) can be silent for a long time; allow for its slowest step.
+      const longest = Math.max(0, ...runningSteps.map((s) => expectOf(s) ?? 0));
+      limit = Math.max(TIMING.parallelStallMs, TIMING.stallFactor * longest);
+    } else {
+      const cur = runningSteps[0] ?? task.steps[currentIdx];
+      const expected = cur ? expectOf(cur) : null;
+      limit = expected === null ? TIMING.firstStepStallMs : Math.max(TIMING.minStallMs, TIMING.stallFactor * expected);
+    }
     stalled = idleMs > limit;
   }
 
@@ -217,6 +235,7 @@ export function snapshot(
     done,
     total,
     left,
+    parallel: status === "running" && runningSteps.length > 1 ? runningSteps.length : 0,
     skipped: task.steps.filter((s) => s.status === "skipped").length,
     currentStep: current,
     source: task.source,
@@ -226,7 +245,7 @@ export function snapshot(
       size: st.size,
       note: st.note,
       durationMs: durations.get(task.steps[i]),
-      startedAt: i === currentIdx ? lastAt : undefined,
+      startedAt: status !== "running" || st.status !== "pending" ? undefined : st.startedAt ?? (i === currentIdx ? lastAt : undefined),
     })),
     avgStepMs,
     workDone: totalUnits > 0 ? doneUnits / totalUnits : 0,
@@ -288,11 +307,12 @@ export class History {
     }
   }
 
+  /** An empty title records only the rate per size unit (used for steps ticked off together). */
   record(project: string | undefined, title: string, units: number, ms: number) {
     // Ignore blips and anything that looks like the computer was left alone.
-    if (ms < 1000 || ms > 3 * 60 * 60 * 1000) return;
+    if (units <= 0 || ms < 1000 || ms > 3 * 60 * 60 * 1000) return;
     const data = this.load();
-    const entry: HistoryEntry = { k: stepKey(title), u: units, ms: Math.round(ms), at: Date.now() };
+    const entry: HistoryEntry = { k: title ? stepKey(title) : "", u: units, ms: Math.round(ms), at: Date.now() };
     for (const key of project ? [project, History.ALL] : [History.ALL]) {
       const list = (data.projects[key] ??= []);
       list.push(entry);
@@ -318,7 +338,7 @@ export class History {
     else if (all.length >= 5) perUnitMs = median(rates(all.slice(-100)));
     // Per-step times only from this project: "Build and run tests" differs a lot between repos.
     const byKey = new Map<string, number[]>();
-    for (const e of (project ? mine : all).slice(-200)) byKey.set(e.k, [...(byKey.get(e.k) ?? []), e.ms]);
+    for (const e of (project ? mine : all).slice(-200)) if (e.k) byKey.set(e.k, [...(byKey.get(e.k) ?? []), e.ms]);
     const stepMs: Record<string, number> = {};
     for (const [k, ms] of byKey) if (ms.length >= 2) stepMs[k] = Math.round(median(ms.slice(-10)));
     return { perUnitMs, stepMs };
@@ -564,17 +584,68 @@ export class TaskStore {
     const step = task.steps[idx];
     if (!step) throw new Error(opts.step !== undefined ? `There is no step ${opts.step}; the task has ${task.steps.length} steps.` : "Every step is already finished. Call add_steps or finish_task.");
     if (step.status !== "pending") throw new Error(`Step ${idx + 1} ("${step.title}") is already ${step.status}.`);
+    const prev = task.steps.reduce((t, s) => (s !== step && s.status !== "pending" && s.completedAt ? Math.max(t, s.completedAt) : t), task.startedAt);
     step.status = opts.skip ? "skipped" : "done";
     step.completedAt = Date.now();
-    if (!opts.skip && this.history) {
-      // This step ran from the previous finish (or the task start) until now.
-      const prev = task.steps.reduce((t, s) => (s !== step && s.status !== "pending" && s.completedAt ? Math.max(t, s.completedAt) : t), task.startedAt);
-      this.history.record(task.project, step.title, SIZE_WEIGHT[step.size ?? "medium"], step.completedAt - prev);
-    }
+    if (!opts.skip) this.learn(task, step, prev);
     if (opts.note) step.note = clip(opts.note);
     this.predict(task);
     this.touch(task);
     return task;
+  }
+
+  /** Throws if any of these steps can't be started (no such step, or already finished). */
+  checkStartable(id: string | undefined, steps: number[], task = this.get(id)) {
+    if (task.status !== "running") throw new Error(`Task "${task.title}" is already ${task.status}.`);
+    for (const n of steps) {
+      const st = task.steps[n - 1];
+      if (!st) throw new Error(`There is no step ${n}; the task has ${task.steps.length} steps.`);
+      if (st.status !== "pending") throw new Error(`Step ${n} ("${st.title}") is already ${st.status}.`);
+    }
+  }
+
+  /** Marks steps as started now; several can run at the same time (subagents, parallel jobs). */
+  startSteps(id: string | undefined, steps: number[]): Task {
+    const task = this.adopt(this.get(id));
+    this.checkStartable(id, steps, task);
+    const now = Date.now();
+    for (const n of steps) task.steps[n - 1].startedAt ??= now;
+    this.predict(task);
+    this.touch(task);
+    return task;
+  }
+
+  /**
+   * Learns a finished step's time. A step with its own start time is timed exactly. Otherwise
+   * its time runs from the previous finish, which is only right if steps are reported as they
+   * finish: steps ticked off within a few seconds of each other (after parallel work, or at the
+   * end of a turn) are learned together, as a rate per size unit, not as 18 minutes and 0s.
+   * So the latest such step is held back until the next one shows whether it was a burst.
+   */
+  private learn(task: Task, step: Step, prevFinish: number) {
+    if (!this.history) return;
+    const units = SIZE_WEIGHT[step.size ?? "medium"];
+    const now = step.completedAt!;
+    if (step.startedAt !== undefined) {
+      this.history.record(task.project, step.title, units, now - step.startedAt);
+      return;
+    }
+    const held = task.pendingRecord;
+    // A burst: a near-instant tick right after a much longer one (a 1s step after a 1s step is just quick).
+    const gap = held ? now - held.at : Infinity;
+    if (held && gap < TIMING.burstMs && gap * 5 < held.ms) {
+      task.pendingRecord = { title: "", units: held.units + units, ms: held.ms + (now - held.at), at: now };
+      return;
+    }
+    this.flushLearning(task);
+    task.pendingRecord = { title: step.title, units, ms: now - prevFinish, at: now };
+  }
+
+  private flushLearning(task: Task) {
+    const held = task.pendingRecord;
+    if (!held) return;
+    task.pendingRecord = undefined;
+    this.history?.record(task.project, held.title, held.units, held.ms);
   }
 
   addSteps(id: string | undefined, steps: PlannedStep[]): Task {
@@ -597,6 +668,7 @@ export class TaskStore {
         s.completedAt = now;
       }
     }
+    this.flushLearning(task);
     task.status = outcome;
     task.finishedAt = now;
     this.touch(task);

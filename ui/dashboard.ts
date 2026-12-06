@@ -12,6 +12,7 @@ style.textContent =
    .top { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 18px; }
    .top h1 { font-size: 17px; font-weight: 650; margin: 0; }
    .top .count { color: var(--muted); font-size: 13px; }
+   .version-note { margin: 0 0 18px; border-color: var(--warn); }
    section.group + section.group { margin-top: 28px; }
    .group-head[hidden] { display: none; }
    .group-head { display: flex; align-items: center; justify-content: space-between; margin: 0 2px 10px; }
@@ -54,6 +55,7 @@ function viewFor(s: Snapshot): TaskView {
 async function refresh() {
   try {
     const res = await fetch(single ? `/api/tasks/${single}` : "/api/tasks", { cache: "no-store" });
+    checkServerVersion(res.headers.get("x-task-eta-version"));
     if (!res.ok) throw new Error(String(res.status));
     const data = (await res.json()) as Snapshot | Snapshot[];
     const snaps = Array.isArray(data) ? data : [data];
@@ -128,3 +130,16 @@ main.querySelector("#clear")?.addEventListener("click", async () => {
 refresh();
 setInterval(refresh, POLL_MS);
 setInterval(() => views.forEach((v) => v.tick()), 1000);
+
+// The page comes from the files on disk, but an older task-eta process may still be the one
+// answering (it keeps the code it started with). Say so, with the fix.
+declare const __VERSION__: string;
+let versionNoted = false;
+function checkServerVersion(server: string | null) {
+  if (versionNoted || server === __VERSION__) return;
+  versionNoted = true;
+  const note = document.createElement("div");
+  note.className = "note version-note";
+  note.innerHTML = `This dashboard is answered by an older task-eta${server ? ` (${server})` : ""}, so some numbers may look out of date. To switch to ${__VERSION__}, stop it: run <code>lsof -nP -iTCP:${location.port || 80} -sTCP:LISTEN</code>, then <code>kill</code> the PID it shows.`;
+  main.insertBefore(note, main.children[1] ?? null);
+}

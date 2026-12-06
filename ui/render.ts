@@ -80,7 +80,7 @@ export class TaskView {
         big.textContent = `No update for ${formatDuration(idle)}`;
         big.classList.add("soft", "over");
       }
-      set(".remaining-label", "the AI may have stopped, or is waiting for you");
+      set(".remaining-label", s.parallel ? `waiting on ${s.parallel} steps running at once; the AI may have stopped` : "the AI may have stopped, or is waiting for you");
       set(".elapsed", formatDuration(now - s.startedAt));
       set(".eta", "—");
       return;
@@ -96,7 +96,8 @@ export class TaskView {
     let label = "left";
     if (s.left === 0) label = "all steps done";
     else if (remaining === null) label = "after the first step";
-    else if (remaining < 0) label = "over the estimate";
+    else if (remaining < 0) label = s.parallel ? `over the estimate · ${s.parallel} steps running at once` : "over the estimate";
+    else if (s.parallel) label = `left · ${s.parallel} steps running at once`;
     else if (s.basis === "guess") label = "left · initial guess";
     else if (s.basis === "history") label = "left · from past runs";
     else if (s.rangeLowAt !== undefined && s.rangeHighAt !== undefined)
@@ -105,8 +106,12 @@ export class TaskView {
     set(".elapsed", formatDuration(now - s.startedAt));
     set(".eta-label", remaining !== null && remaining < 0 && s.left > 0 ? "Was due" : "Finish at");
     set(".eta", s.left > 0 && s.etaAt !== null ? clock(s.etaAt - this.skew) : "—");
-    const cur = s.steps.find((x) => x.startedAt !== undefined);
-    if (cur?.startedAt !== undefined) set(".step.current .dur", `${formatDuration(now - cur.startedAt)} so far`);
+    // Every running step gets its own timer (several run at once with subagents).
+    this.el.querySelectorAll<HTMLElement>(".step.current[data-started]").forEach((li) => {
+      const d = li.querySelector(".dur");
+      const text = `${formatDuration(now - Number(li.dataset.started))} so far`;
+      if (d && d.textContent !== text) d.textContent = text;
+    });
   }
 
   private render() {
@@ -216,7 +221,7 @@ export class TaskView {
     const kind = isCurrent ? "current" : st.status;
     const icon = ICONS[kind as keyof typeof ICONS] ?? ICONS.pending;
     const dur = isCurrent ? "" : st.durationMs !== undefined && st.status === "done" ? formatDuration(st.durationMs) : st.status === "skipped" ? "skipped" : st.status === "unreached" ? "not reached" : "";
-    return `<li class="step ${kind}">
+    return `<li class="step ${kind}"${isCurrent ? ` data-started="${st.startedAt}"` : ""}>
         <span class="icon" role="img" aria-label="${STEP_LABEL[kind]}">${icon}</span>
         <span class="text"><span class="step-title">${esc(st.title)}</span>${st.size && st.size !== "medium" ? `<span class="size ${st.size}">${st.size}</span>` : ""}${st.note ? `<small>${esc(st.note)}</small>` : ""}</span>
         <span class="dur">${dur}</span>
