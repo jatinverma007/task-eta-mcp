@@ -3,6 +3,7 @@
 [![npm](https://img.shields.io/npm/v/task-eta-mcp)](https://www.npmjs.com/package/task-eta-mcp)
 [![CI](https://github.com/jatinverma007/task-eta-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/jatinverma007/task-eta-mcp/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+[![task-eta-mcp MCP server](https://glama.ai/mcp/servers/jatinverma007/task-eta-mcp/badges/score.svg)](https://glama.ai/mcp/servers/jatinverma007/task-eta-mcp)
 
 <img src="docs/dashboard.png" alt="task-eta dashboard: a running task with two subagent steps running at once, and finished tasks below" width="860">
 
