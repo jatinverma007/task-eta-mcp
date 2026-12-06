@@ -115,6 +115,31 @@ args = ["-y", "task-eta-mcp@latest"]
 claude mcp add --scope user task-eta -- npx -y task-eta-mcp@latest
 ```
 
+### Claude Code without tool calls (hooks)
+
+Instead of asking the AI to report its steps, task-eta can read Claude Code's own task list through [hooks](https://code.claude.com/docs/en/hooks). Every task Claude creates becomes a step, and every task it completes ticks one off. The AI doesn't need to remember anything, and it costs no tokens.
+
+1. Install it globally, so each hook starts quickly (hooks run on every event):
+   ```bash
+   npm install -g task-eta-mcp@latest
+   ```
+2. Print the hook settings and add them to `~/.claude/settings.json` (all projects) or `.claude/settings.json` (one project). If the file already has a `"hooks"` section, merge the entries into it:
+   ```bash
+   task-eta-mcp hooks-config
+   ```
+3. Keep the dashboard open in another terminal, and restart Claude Code:
+   ```bash
+   task-eta-mcp dashboard
+   ```
+
+What happens:
+- Claude's tasks in a session become one task-eta task called "Claude Code in *your folder*".
+- When Claude finishes its turn with every step done, the task is finished. With steps still open, it stays running, since Claude may be waiting for you.
+- Ending the session (`/exit`, `/clear`) closes the task, as stopped if steps were left.
+- Older Claude Code versions, which keep a todo list instead of tasks, are tracked through `TodoWrite`.
+
+Use hooks or the MCP server in Claude Code, not both: with both, a task the AI also reports shows up twice. The hooks only know the steps, not their sizes, so every step counts as medium.
+
 ### Claude Desktop
 
 Open `claude_desktop_config.json` (in the app: Settings → Developer → Edit Config; or on macOS, `~/Library/Application Support/Claude/claude_desktop_config.json`), add the block below, then quit Claude completely (Cmd+Q) and reopen it:
@@ -191,11 +216,35 @@ The AI decides when to use tools, and some apps don't pass task-eta's built-in i
 
 > For any task with 3 or more steps, use the task-eta tools: call `start_task` with your planned steps (sized small, medium or large) first, `complete_step` with the task_id after each step, and `finish_task` at the end. If the plan changes, update the same task instead of starting a new one.
 
+## How accurate is it?
+
+Every estimate made while a task runs is saved, and scored when the task finishes. To see how far off past estimates were:
+
+```bash
+npx -y task-eta-mcp@latest stats
+```
+
+```
+task-eta accuracy · 24 finished tasks
+
+                  tasks   typical error   within ±25%   estimates ran
+At the start         18            ±48%       6 of 18       too short
+Under 1/3 done       21            ±31%      10 of 21       too short
+1/3 to 2/3 done      22            ±19%      15 of 22     about right
+Over 2/3 done        20            ±11%      17 of 20     about right
+```
+
+*(Example output.)* The error is how far off the finish time was, as a share of the time that was still left. Only tasks finished with `finish_task` (or by the hooks) are scored.
+
 ## Options
 
 | Flag / env | Default | Meaning |
 |---|---|---|
 | `dashboard` (command) | — | Run only the live dashboard until Ctrl+C |
+| `stats` (command) | — | Show how accurate past estimates were |
+| `hooks-config` (command) | — | Print Claude Code hook settings ([hooks](#claude-code-without-tool-calls-hooks)) |
+| `hook` (command) | — | Run by Claude Code for each hook event; reads the event from stdin |
+| `TASK_ETA_DEBUG=1` | off | `hook`: print what each event changed, to stderr |
 | `--http` | off | Remote mode: Streamable HTTP at `/mcp` |
 | `--port`, `PORT` / `TASK_ETA_PORT` | 3000 remote, 4545 dashboard | Port |
 | `--host` | `127.0.0.1` | Listen address (`0.0.0.0` when deploying) |
@@ -219,14 +268,15 @@ The AI decides when to use tools, and some apps don't pass task-eta's built-in i
 | Claude Desktop: `spawn npx ENOENT` | Use the full path from `which npx` as the command (see [Claude Desktop](#claude-desktop)). |
 | The AI never starts a timer | Ask for it: *"Use task-eta to track this"*, or add the instruction above. |
 | "N tasks are running, so pass task_id" | Expected when several chats share one server (Claude Desktop): the AI should retry with the task_id it was given. |
+| Hooks: nothing shows up | Run `task-eta-mcp hooks-config` again and check the settings were saved, type `/hooks` in Claude Code to see them, then restart Claude Code. Make sure `task-eta-mcp` runs from your terminal (`npm install -g task-eta-mcp@latest`). |
 | A task is stuck on **No updates** | The AI stopped reporting. Use **Mark done** or **Stop** on the dashboard, or ask the AI to call `finish_task`. |
 | "403 Forbidden" through a tunnel | Start task-eta with `--public-url` set to the tunnel's https address. |
 
 ## Privacy and cost
 
-- **Local mode** saves task titles, step names and notes as JSON files in `~/.task-eta/tasks` on your computer, and serves the dashboard only to your own machine. Nothing is sent anywhere else. Tasks older than 24 hours are deleted. Step titles and times (not notes) are also kept in `~/.task-eta/tasks/.history.json`, the last 300 per project, to learn how long work takes. Delete that file to reset the learning.
+- **Local mode** saves task titles, step names and notes as JSON files in `~/.task-eta/tasks` on your computer, and serves the dashboard only to your own machine. Nothing is sent anywhere else. Tasks older than 24 hours are deleted. Step titles and times (not notes) are also kept in `~/.task-eta/tasks/.history.json`, the last 300 per project, to learn how long work takes. Delete that file to reset the learning. Scores of past estimates (times and errors, no titles) are kept in `~/.task-eta/tasks/.accuracy.json`, the last 500 tasks. With hooks, the Claude Code session id is stored only as a hash.
 - **Remote mode** keeps tasks in the server's memory only; see the note above about links.
-- **Cost:** about 680 tokens of tool definitions per request while task-eta is installed, and about 25–40 tokens per tool call. A typical 8-step task uses roughly 260 tokens of replies. The full task data for the in-chat card is sent in `_meta`, which apps give to their UI, not to the model.
+- **Cost:** with [hooks](#claude-code-without-tool-calls-hooks), nothing: no tools are added and the AI makes no calls. With the MCP server, about 680 tokens of tool definitions per request while task-eta is installed, and about 25–40 tokens per tool call. A typical 8-step task uses roughly 260 tokens of replies. The full task data for the in-chat card is sent in `_meta`, which apps give to their UI, not to the model.
 
 ## Uninstall
 
@@ -245,6 +295,7 @@ src/format.ts     ETA math types and text formatting (shared with the browser vi
 src/store.ts      Tasks, steps and the estimate
 src/server.ts     MCP tools, instructions and the in-chat widget resource
 src/web.ts        Live dashboard routes
+src/hooks.ts      Claude Code hooks adapter
 src/index.ts      Command line: local (stdio) and remote (HTTP) modes
 ui/               Browser views: in-chat widget (MCP Apps) and dashboard
 test/             End-to-end tests with the official MCP client

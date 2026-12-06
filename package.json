@@ -1,6 +1,6 @@
 {
   "name": "task-eta-mcp",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "description": "MCP server that shows elapsed time, steps done and estimated time left for AI agent tasks. Works with Codex, Claude and ChatGPT.",
   "main": "dist/index.js",
   "scripts": {
@@ -21,7 +21,8 @@
     "claude-code",
     "ai-agents",
     "dashboard",
-    "countdown"
+    "countdown",
+    "claude-code-hooks"
   ],
   "author": "Jatin Verma",
   "license": "MIT",

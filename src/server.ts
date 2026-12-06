@@ -5,7 +5,7 @@ import { z } from "zod";
 import { AmbiguousTaskError, type TaskStore } from "./store.js";
 
 export const NAME = "task-eta";
-export const VERSION = "1.3.0";
+export const VERSION = "1.4.0";
 const WIDGET_URI = "ui://task-eta/progress-v1.html";
 /** Where the full task snapshot goes in tool results (for the in-chat card, not the model). */
 export const SNAPSHOT_META = "task-eta/snapshot";

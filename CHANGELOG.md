@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.4.0
+- **Claude Code hooks: progress without tool calls.** `task-eta-mcp hook` reads Claude Code's own task list (`TaskCreated`, `TaskCompleted`, or `TodoWrite` on older versions) and turns it into a task-eta task, finished when Claude stops with every step done or when the session ends. No tokens, and nothing for the AI to remember. `task-eta-mcp hooks-config` prints the settings to add.
+- **Accuracy log.** Every estimate is saved while a task runs and scored when it finishes (`~/.task-eta/tasks/.accuracy.json`). `task-eta-mcp stats` shows how far off estimates were at the start, a third of the way, two thirds, and near the end.
+- Tasks from different hook sessions are never shown as replacing each other.
+
 ## 1.3.0
 - **Learns from past runs, per project.** Finished step times are kept locally (`~/.task-eta/tasks/.history.json`, last 300 per project). New tasks start with an estimate based on how fast work usually goes in that project ("from past runs"), and steps seen at least twice before use their usual time. The current run takes over as steps finish.
 - **About 90% fewer tokens.** Replies to the model are one short line (≈26 tokens per step instead of ≈290); the full task snapshot moves to `_meta` for the in-chat card. Tool descriptions and instructions are half the size (≈680 tokens instead of ≈1,350). The AI is no longer asked to repeat the status line.

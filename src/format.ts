@@ -16,6 +16,17 @@ export interface Step {
   size?: StepSize;
   completedAt?: number;
   note?: string;
+  /** The app's own id for this step (e.g. a Claude Code task id), when tracked by hooks. */
+  ref?: string;
+}
+
+/** What the estimate said at one moment, kept so finished tasks can be scored. */
+export interface Prediction {
+  at: number;
+  /** Share of the work done then, 0–1. */
+  w: number;
+  etaAt: number;
+  basis: "measured" | "history" | "guess";
 }
 
 export interface Task {
@@ -33,6 +44,10 @@ export interface Task {
   project?: string;
   /** Process that owns the task (local mode), to notice when its app has closed. */
   ownerPid?: number;
+  /** Hashed app session id, for tasks tracked by hooks rather than tool calls. */
+  session?: string;
+  /** Estimates made while the task ran (scored when it finishes). */
+  predictions?: Prediction[];
   steps: Step[];
 }
 

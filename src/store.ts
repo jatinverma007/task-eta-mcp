@@ -3,16 +3,18 @@ import { mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync, 
 import { join } from "node:path";
 import { homedir } from "node:os";
 
-import { SIZE_WEIGHT, statusLine, stepKey, type HistoryStats, type StepSize, type Snapshot, type Step, type StepStatus, type Task, type TaskStatus } from "./format.js";
+import { SIZE_WEIGHT, statusLine, stepKey, type HistoryStats, type Prediction, type StepSize, type Snapshot, type Step, type StepStatus, type Task, type TaskStatus } from "./format.js";
 export * from "./format.js";
 
 /** A planned step: a plain title, or a title with a size. */
-export type PlannedStep = string | { title: string; size?: StepSize };
+export type PlannedStep = string | { title: string; size?: StepSize; ref?: string };
 
 function toStep(p: PlannedStep): Step {
   const title = clip(typeof p === "string" ? p : p.title);
   const size = typeof p === "string" ? undefined : p.size;
-  return size && size !== "medium" ? { title, status: "pending", size } : { title, status: "pending" };
+  const step: Step = size && size !== "medium" ? { title, status: "pending", size } : { title, status: "pending" };
+  if (typeof p !== "string" && p.ref) step.ref = clip(p.ref);
+  return step;
 }
 
 export const LIMITS = { maxTasks: 1000, maxSteps: 100, maxText: 200, ttlMs: 24 * 60 * 60 * 1000 };
@@ -323,6 +325,90 @@ export class History {
   }
 }
 
+/** One finished task, scored: how far each estimate was off. */
+export interface AccuracyEntry {
+  at: number;
+  project?: string;
+  /** Total time the task took. */
+  ms: number;
+  steps: number;
+  /** w: share of work done when the estimate was made; e: (estimated − actual finish) ÷ time that was left. */
+  points: { w: number; b: Prediction["basis"]; e: number }[];
+}
+
+/**
+ * Keeps a score of past estimates so you can see how good they are, on this computer only.
+ * A positive error means the estimate was too long (the task finished early).
+ */
+export class Accuracy {
+  static readonly MAX = 500;
+  constructor(private file: string) {}
+
+  load(): AccuracyEntry[] {
+    try {
+      const data = JSON.parse(readFileSync(this.file, "utf8"));
+      return Array.isArray(data?.entries) ? data.entries : [];
+    } catch {
+      return [];
+    }
+  }
+
+  record(task: Task) {
+    const end = task.finishedAt;
+    if (!end || !task.predictions?.length) return;
+    const points = task.predictions
+      .map((p) => ({ p, left: end - p.at }))
+      // Estimates made in the last few seconds say little; skip them.
+      .filter(({ left }) => left >= 10_000)
+      .map(({ p, left }) => ({ w: p.w, b: p.basis, e: Math.round(((p.etaAt - end) / left) * 1000) / 1000 }));
+    if (!points.length) return;
+    const entries = this.load();
+    entries.push({ at: end, project: task.project, ms: end - task.startedAt, steps: task.steps.length, points });
+    if (entries.length > Accuracy.MAX) entries.splice(0, entries.length - Accuracy.MAX);
+    try {
+      const tmp = `${this.file}.${process.pid}.tmp`;
+      writeFileSync(tmp, JSON.stringify({ v: 1, entries }));
+      renameSync(tmp, this.file);
+    } catch {
+      // Scoring is a nice-to-have; never fail a tool call over it.
+    }
+  }
+}
+
+/** A plain-text table of how accurate past estimates were, by how far along the task was. */
+export function accuracyReport(entries: AccuracyEntry[]): string {
+  if (!entries.length) return "No finished tasks scored yet. Accuracy is recorded when a task is finished with finish_task (or by the hooks).\n";
+  const buckets: [string, (w: number) => boolean][] = [
+    ["At the start", (w) => w === 0],
+    ["Under 1/3 done", (w) => w > 0 && w < 1 / 3],
+    ["1/3 to 2/3 done", (w) => w >= 1 / 3 && w < 2 / 3],
+    ["Over 2/3 done", (w) => w >= 2 / 3],
+  ];
+  const pct = (x: number) => `${Math.round(x * 100)}%`;
+  const rows = buckets.map(([label, inB]) => {
+    // One estimate per task per row (the first one), so long tasks don't count many times.
+    const errs = entries.map((en) => en.points.find((p) => inB(p.w))?.e).filter((e): e is number => e !== undefined);
+    if (!errs.length) return [label, "0", "–", "–", "–"];
+    const typical = median(errs.map(Math.abs));
+    const bias = median(errs);
+    const within = errs.filter((e) => Math.abs(e) <= 0.25).length;
+    const tendency = bias > 0.05 ? "too long" : bias < -0.05 ? "too short" : "about right";
+    return [label, String(errs.length), `±${pct(typical)}`, `${within} of ${errs.length}`, tendency];
+  });
+  const head = ["", "tasks", "typical error", "within ±25%", "estimates ran"];
+  const widths = head.map((h, i) => Math.max(h.length, ...rows.map((r) => r[i].length)));
+  const line = (r: string[]) => r.map((c, i) => (i === 0 ? c.padEnd(widths[i]) : c.padStart(widths[i]))).join("   ").trimEnd();
+  return [
+    `task-eta accuracy · ${entries.length} finished task${entries.length === 1 ? "" : "s"}`,
+    "",
+    line(head),
+    ...rows.map(line),
+    "",
+    "Error: how far off the finish time was, as a share of the time that was still left.",
+    "",
+  ].join("\n");
+}
+
 export interface StoreOptions {
   /** Also save tasks here so one dashboard can show every session on this computer. */
   dir?: string;
@@ -330,6 +416,8 @@ export interface StoreOptions {
   requireId?: boolean;
   /** Folder the AI app runs in; step times are learned per project. */
   project?: string;
+  /** Don't tie tasks to this process (hooks run as short-lived processes; the session ending finishes the task). */
+  noOwner?: boolean;
 }
 
 export class TaskStore {
@@ -339,15 +427,19 @@ export class TaskStore {
   private dir?: string;
   private requireId: boolean;
   private project?: string;
+  private noOwner: boolean;
   readonly history?: History;
+  readonly accuracy?: Accuracy;
 
   constructor(opts: StoreOptions = {}) {
     this.dir = opts.dir;
     this.requireId = !!opts.requireId;
     this.project = opts.project;
+    this.noOwner = !!opts.noOwner;
     if (this.dir) {
       mkdirSync(this.dir, { recursive: true });
       this.history = new History(join(this.dir, ".history.json"));
+      this.accuracy = new Accuracy(join(this.dir, ".accuracy.json"));
     }
   }
 
@@ -364,7 +456,7 @@ export class TaskStore {
     let replaced = false;
     const resolved = t.steps.some((s) => s.status !== "pending");
     if (t.status === "running" && !resolved && now - t.updatedAt > TIMING.replacedAfterMs) {
-      replaced = all.some((u) => u.id !== t.id && u.source === t.source && u.ownerPid === t.ownerPid && u.startedAt > t.updatedAt);
+      replaced = all.some((u) => u.id !== t.id && u.source === t.source && u.ownerPid === t.ownerPid && u.session === t.session && u.startedAt > t.updatedAt);
     }
     return snapshot(t, now, processAlive, { replaced, history: this.history?.stats(t.project) });
   }
@@ -391,7 +483,7 @@ export class TaskStore {
    * running (a retry, or a new model picking the work back up), that task is returned
    * instead, with reused = true.
    */
-  create(title: string, steps: PlannedStep[], guessMinutes?: number, source?: string): { task: Task; reused: boolean } {
+  create(title: string, steps: PlannedStep[], guessMinutes?: number, source?: string, session?: string): { task: Task; reused: boolean } {
     this.prune();
     this.sync();
     const now = Date.now();
@@ -416,12 +508,15 @@ export class TaskStore {
       guessMinutes: guessMinutes && guessMinutes > 0 ? guessMinutes : undefined,
       source: source ? clip(source) : undefined,
       project: this.project,
-      ownerPid: this.dir ? process.pid : undefined,
+      ownerPid: this.dir && !this.noOwner ? process.pid : undefined,
+      session,
       steps: planned,
     };
     this.tasks.set(task.id, task);
     this.lastId = task.id;
+    // Saved first: scoring re-reads the task folder and would drop a task not yet on disk.
     this.persist(task);
+    if (this.predict(task)) this.persist(task);
     return { task, reused: false };
   }
 
@@ -456,7 +551,7 @@ export class TaskStore {
 
   /** Takes over a task (e.g. after a restart) so changes are saved under this process. */
   private adopt(task: Task): Task {
-    if (this.dir) task.ownerPid = process.pid;
+    if (this.dir && !this.noOwner) task.ownerPid = process.pid;
     this.tasks.set(task.id, task);
     this.lastId = task.id;
     return task;
@@ -477,6 +572,7 @@ export class TaskStore {
       this.history.record(task.project, step.title, SIZE_WEIGHT[step.size ?? "medium"], step.completedAt - prev);
     }
     if (opts.note) step.note = clip(opts.note);
+    this.predict(task);
     this.touch(task);
     return task;
   }
@@ -486,6 +582,7 @@ export class TaskStore {
     if (task.status !== "running") throw new Error(`Task "${task.title}" is already ${task.status}.`);
     const room = LIMITS.maxSteps - task.steps.length;
     for (const st of steps.slice(0, Math.max(0, room)).map(toStep)) if (st.title) task.steps.push(st);
+    this.predict(task);
     this.touch(task);
     return task;
   }
@@ -503,7 +600,27 @@ export class TaskStore {
     task.status = outcome;
     task.finishedAt = now;
     this.touch(task);
+    if (outcome === "done") this.accuracy?.record(task);
     return task;
+  }
+
+  /** The newest task tracked for an app session (hooks), if any. */
+  forSession(session: string): Task | undefined {
+    const t = this.list().find((x) => x.session === session);
+    if (t) this.tasks.set(t.id, t);
+    return t;
+  }
+
+  /** Notes what the estimate says now, so the task can be scored when it finishes. */
+  private predict(task: Task): boolean {
+    if (!this.accuracy) return false;
+    const snap = this.view(task);
+    if (snap.status !== "running" || snap.left === 0 || snap.etaAt === null || snap.basis === "none") return false;
+    const list = (task.predictions ??= []);
+    list.push({ at: Date.now(), w: Math.round(snap.workDone * 1000) / 1000, etaAt: snap.etaAt, basis: snap.basis });
+    // Keep the first estimate and the most recent ones.
+    if (list.length > 60) list.splice(1, list.length - 60);
+    return true;
   }
 
   /** Removes finished and stopped tasks, from every session when the folder is shared. Returns how many. */

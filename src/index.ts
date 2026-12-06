@@ -6,7 +6,8 @@ import { createMcpHandler } from "@modelcontextprotocol/server";
 import { serveStdio } from "@modelcontextprotocol/server/stdio";
 import { hostHeaderValidation, localhostHostValidation, toNodeHandler } from "@modelcontextprotocol/node";
 import { createServer, NAME, VERSION } from "./server.js";
-import { TaskStore } from "./store.js";
+import { accuracyReport, TaskStore } from "./store.js";
+import { handleHook, hooksConfig } from "./hooks.js";
 import { handleDashboard } from "./web.js";
 
 const HELP = `${NAME} ${VERSION} — an MCP server that shows how long an AI task will take.
@@ -16,6 +17,9 @@ Usage:
   task-eta-mcp                 Local mode (stdio), for Codex, Claude Code, Claude Desktop, Cursor…
                                Also serves a live dashboard at http://127.0.0.1:4545
   task-eta-mcp --http          Remote mode (Streamable HTTP at /mcp), for ChatGPT and claude.ai
+  task-eta-mcp stats           How accurate past estimates were
+  task-eta-mcp hooks-config    Print Claude Code hook settings (track progress without tool calls)
+  task-eta-mcp hook            Run by Claude Code for each hook event (reads the event from stdin)
 
 Options:
   --port <n>         Local mode: dashboard port (default 4545, env TASK_ETA_PORT)
@@ -47,7 +51,26 @@ if (values.help) {
   process.exit(0);
 }
 
-if (positionals[0] === "dashboard") {
+if (positionals[0] === "hook") {
+  // Must never block or slow Claude Code: always exit 0, print nothing on stdout.
+  let raw = "";
+  process.stdin.setEncoding("utf8");
+  process.stdin.on("data", (c) => (raw += c));
+  process.stdin.on("end", () => {
+    try {
+      const result = handleHook(JSON.parse(raw || "{}"));
+      if (process.env.TASK_ETA_DEBUG) log(result);
+    } catch (e) {
+      log(`hook: ${(e as Error).message}`);
+    }
+    process.exit(0);
+  });
+} else if (positionals[0] === "hooks-config") {
+  process.stdout.write(JSON.stringify(hooksConfig(), null, 2) + "\n");
+} else if (positionals[0] === "stats") {
+  const store = new TaskStore({ dir: TaskStore.defaultDir() });
+  process.stdout.write(accuracyReport(store.accuracy!.load()));
+} else if (positionals[0] === "dashboard") {
   // Standalone dashboard: shows tasks from every Claude, Codex or Cursor session on this computer.
   const store = new TaskStore({ dir: TaskStore.defaultDir() });
   const port = Number(values.port ?? process.env.TASK_ETA_PORT ?? 4545);
