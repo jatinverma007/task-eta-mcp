@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.4.4
+- Releases publish themselves: publishing a GitHub release runs the tests, publishes to npm through npm trusted publishing (no token, with a provenance badge), waits until npm serves the version, then updates the MCP Registry listing. The MCP publisher tool is pinned and its checksum verified.
+- CI runs with read-only permissions. Added `glama.json` (Glama maintainers) and the Glama score badge in the README.
+
 ## 1.4.3
 - Listed in the official MCP Registry as `io.github.jatinverma007/task-eta-mcp` (`server.json`, and `mcpName` in package.json). A test checks that the versions in package.json, server.json and the code agree.
 - README: a new screenshot (parallel steps and a Claude Code hooks task), and the uninstall steps now cover the hooks and the global install.
