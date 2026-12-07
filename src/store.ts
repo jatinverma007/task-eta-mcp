@@ -4,7 +4,8 @@ import { join, sep } from "node:path";
 import { CommandHistory, readLive, type LiveEntry } from "./live.js";
 import { homedir } from "node:os";
 
-import { planRemaining, similarKey, SIZE_WEIGHT, statusLine, stepKey, stepLeft, type HistoryStats, type LiveCommand, type LivePlan, type Prediction, type StepSize, type Snapshot, type Step, type StepStatus, type Task, type TaskStatus } from "./format.js";
+import { VERSION } from "./version.js";
+import { planRemaining, similarKey, SIZE_WEIGHT, statusLine, stepKey, stepKind, stepLeft, type StepKind, type HistoryStats, type LiveCommand, type LivePlan, type Prediction, type StepSize, type Snapshot, type Step, type StepStatus, type Task, type TaskStatus } from "./format.js";
 export * from "./format.js";
 
 /** A planned step: a plain title, or a title with a size. */
@@ -50,6 +51,26 @@ export const TIMING = {
   /** A task with no progress this long, after the same app started a newer one, is shown as replaced. */
   replacedAfterMs: 10 * 60 * 1000,
 };
+
+/** History key for a project named by the AI ("My App" and "my-app" are the same project). */
+export function projectKey(name?: string): string | undefined {
+  const k = name ? stepKey(name).slice(0, 60) : "";
+  return k ? `name:${k}` : undefined;
+}
+
+/**
+ * How far off estimates usually are at each point of a task, until this computer has scored
+ * enough tasks of its own: wide at the start, narrower near the end. From replays of real tasks.
+ */
+const DEFAULT_CALIBRATION: { lo: number; hi: number }[] = [
+  { lo: -0.6, hi: 1.5 },
+  { lo: -0.55, hi: 1.2 },
+  { lo: -0.45, hi: 0.8 },
+  { lo: -0.3, hi: 0.5 },
+];
+
+/** Estimates are scored per version of the estimator, so an old one's errors don't size the new one's range. */
+export const ESTIMATOR = 2;
 
 /** True unless the process is known to have exited. */
 export function processAlive(pid: number): boolean {
@@ -149,7 +170,53 @@ export function snapshot(
     const near = similarKey(k, Object.keys(stepMs));
     return near ? stepMs[near] : undefined;
   };
-  const expectOf = (st: Step): number | null => known(st) ?? (perUnit !== null ? perUnit * w(st) : null);
+  // A step's duration runs from the previous finish (or the task start) to its own finish.
+  // A step with its own start time ran from then.
+  const durations = new Map<Step, number>();
+  let prev = task.startedAt;
+  for (const st of [...finishedSteps].filter((x) => x.status !== "unreached").sort((a, b) => (a.completedAt ?? 0) - (b.completedAt ?? 0))) {
+    const from = st.startedAt ?? prev;
+    durations.set(st, Math.max(0, (st.completedAt ?? from) - from));
+    prev = st.completedAt ?? prev;
+  }
+
+  // Builds and test runs go at their own speed, nothing like the AI's reading and editing. Each
+  // kind of step is timed from steps of that kind: in this task, and in past runs.
+  const unmeasured = new Set<Exclude<StepKind, "work">>();
+  const guessed = new Set<StepKind>();
+  const kindRates = new Map<StepKind, number | null>();
+  const kindRate = (kind: StepKind): number | null => {
+    if (kindRates.has(kind)) return kindRates.get(kind)!;
+    const doneK = task.steps.filter((s) => s.status === "done" && stepKind(s.title) === kind);
+    const unitsK = doneK.reduce((a, s) => a + w(s), 0);
+    const msK = doneK.reduce((a, s) => a + (durations.get(s) ?? 0), 0);
+    const heavier = task.steps.some((s) => s.status === "pending" && stepKind(s.title) === kind && !coveredLive(s) && w(s) > Math.max(0, ...doneK.map(w)));
+    const measured = unitsK > 0 && (msK >= TIMING.minEvidenceMs || !heavier) ? msK / unitsK : null;
+    const hist = extra.history?.kindMs?.[kind] ?? (kind === "work" ? histPerUnit : null);
+    const prior = hist ?? guessPerUnit;
+    let rate: number | null = null;
+    if (measured !== null && prior !== null) {
+      const pw = hist !== null ? priorUnits * 2 : priorUnits;
+      rate = (prior * pw + measured * unitsK) / (pw + unitsK);
+    } else rate = measured ?? prior;
+    if (measured === null && hist === null && prior !== null) guessed.add(kind);
+    kindRates.set(kind, rate);
+    return rate;
+  };
+  let usedGuess = false;
+  const expectOf = (st: Step, note = false): number | null => {
+    const k = known(st);
+    if (k !== undefined) return k;
+    const kind = stepKind(st.title);
+    const rate = kindRate(kind);
+    if (rate !== null) {
+      if (note && guessed.has(kind)) usedGuess = true;
+      return rate * w(st);
+    }
+    // Nothing is known about this kind of step yet: the general speed is only a minimum for it.
+    if (note && kind !== "work" && perUnit !== null) unmeasured.add(kind);
+    return perUnit !== null ? perUnit * w(st) : null;
+  };
   const avgStepMs = perUnit !== null ? perUnit * SIZE_WEIGHT.medium : null;
 
   const left = total - resolved;
@@ -186,13 +253,13 @@ export function snapshot(
   const cmdEnd = cmdEnds.length ? Math.max(...cmdEnds) : null;
   const running = active.map((st) => {
     const viaCommand = cmdEnd !== null && commands.some((c) => c.startedAt >= startOf(st) - 1000) ? cmdEnd - startOf(st) : null;
-    return { start: startOf(st), expect: viaCommand ?? expectOf(st), live: viaCommand !== null };
+    return { start: startOf(st), expect: viaCommand ?? expectOf(st, true), live: viaCommand !== null };
   });
   let after: number | null = 0;
   let usedHistory = false;
   for (const st of task.steps) {
     if (st.status !== "pending" || active.includes(st)) continue;
-    const e = expectOf(st);
+    const e = expectOf(st, true);
     if (known(st) !== undefined) usedHistory = true;
     if (e === null) {
       after = null;
@@ -205,7 +272,10 @@ export function snapshot(
   const plan: LivePlan | null = status === "running" && left > 0 && runningKnown && after !== null ? { after: Math.round(after), running: running.map((r) => ({ start: r.start, expect: Math.round(r.expect!) })) } : null;
   const currentLeftMs = status === "running" && running.length && runningKnown ? Math.round(Math.max(...running.map((r) => stepLeft(now - r.start, r.expect!)))) : null;
   const overrun = running.some((r) => r.expect !== null && now - r.start > r.expect);
+  const atLeast = plan && unmeasured.size ? [...unmeasured].sort() : undefined;
   if (running.some((r) => r.live)) basis = "live";
+  // Part of the time left rests only on the AI's own up-front guess: say so.
+  else if (usedGuess && plan) basis = "guess";
   else if (basis === "none" && usedHistory && plan) basis = "history";
 
   let etaAt: number | null = null;
@@ -224,40 +294,22 @@ export function snapshot(
   const elapsedMs = (finishedAt ?? now) - task.startedAt;
   const current = currentIdx >= 0 ? task.steps[currentIdx].title : status === "running" ? runningSteps[0]?.title : undefined;
 
-  // A step's duration runs from the previous finish (or the task start) to its own finish.
-  const durations = new Map<Step, number>();
-  let prev = task.startedAt;
-  // A step with its own start time ran from then.
-  for (const st of [...finishedSteps].filter((x) => x.status !== "unreached").sort((a, b) => (a.completedAt ?? 0) - (b.completedAt ?? 0))) {
-    const from = st.startedAt ?? prev;
-    durations.set(st, Math.max(0, (st.completedAt ?? from) - from));
-    prev = st.completedAt ?? prev;
-  }
-
   // A likely window around the estimate. Best: from how far off past estimates were at this point
   // of a task (the accuracy log). Otherwise, from how much this task's step speeds vary.
   let rangeLowAt: number | undefined;
   let rangeHighAt: number | undefined;
   const workDone = totalUnits > 0 ? doneUnits / totalUnits : 0;
-  if (status === "running" && remainingMs !== null && remainingMs > 0) {
-    const cal = extra.calibration?.[bucketOf(workDone)];
+  if (status === "running" && remainingMs !== null && remainingMs > 0 && !atLeast) {
+    const own = extra.calibration?.[bucketOf(workDone)];
+    // A command measured live is far more exact than the usual estimate; no range for it.
+    const cal = own && own.n >= TIMING.calibrationMin ? own : basis === "live" ? undefined : DEFAULT_CALIBRATION[bucketOf(workDone)];
     let lo: number | undefined;
     let hi: number | undefined;
-    if (cal && cal.n >= TIMING.calibrationMin) {
+    if (cal) {
       // e = (estimated − actual) ÷ actual time left, so actual = estimate ÷ (1 + e).
       const clamp = (x: number) => Math.min(4, Math.max(-0.8, x));
       lo = remainingMs / (1 + clamp(cal.hi));
       hi = remainingMs / (1 + clamp(cal.lo));
-    } else if (perUnit !== null) {
-      const rates = task.steps
-        .filter((st) => st.status === "done" && durations.has(st))
-        .map((st) => durations.get(st)! / w(st))
-        .sort((a, b) => a - b);
-      if (rates.length >= 2) {
-        const few = rates.length < 4;
-        lo = remainingMs * ((few ? rates[0] : percentile(rates, 0.25)) / perUnit);
-        hi = remainingMs * ((few ? rates[rates.length - 1] : percentile(rates, 0.75)) / perUnit);
-      }
     }
     if (lo !== undefined && hi !== undefined) {
       lo = Math.min(lo, remainingMs);
@@ -278,7 +330,9 @@ export function snapshot(
     } else {
       const cur = runningSteps[0] ?? task.steps[currentIdx];
       const expected = cur ? expectOf(cur) : null;
-      limit = expected === null ? TIMING.firstStepStallMs : Math.max(TIMING.minStallMs, TIMING.stallFactor * expected);
+      // A build or test run of unknown length gets the longer wait: those are often silent for a while.
+      const unknownSlow = !!cur && stepKind(cur.title) !== "work" && known(cur) === undefined && kindRate(stepKind(cur.title)) === null;
+      limit = expected === null || unknownSlow ? Math.max(TIMING.firstStepStallMs, TIMING.stallFactor * (expected ?? 0)) : Math.max(TIMING.minStallMs, TIMING.stallFactor * expected);
     }
     stalled = idleMs > limit;
   }
@@ -313,6 +367,7 @@ export function snapshot(
     etaAt,
     remainingMs,
     plan,
+    atLeast: status === "running" ? atLeast : undefined,
     overrun: status === "running" && overrun,
     currentLeftMs,
     commands,
@@ -340,6 +395,8 @@ interface HistoryEntry {
   u: number;
   ms: number;
   at: number;
+  /** Kind of step, for entries without a title (several steps of one kind ticked off together). */
+  c?: StepKind;
 }
 type HistoryData = { v: 1; projects: Record<string, HistoryEntry[]> };
 
@@ -373,11 +430,12 @@ export class History {
   }
 
   /** An empty title records only the rate per size unit (used for steps ticked off together). */
-  record(project: string | undefined, title: string, units: number, ms: number) {
+  record(project: string | undefined, title: string, units: number, ms: number, kind?: StepKind) {
     // Ignore blips and anything that looks like the computer was left alone.
     if (units <= 0 || ms < 1000 || ms > 3 * 60 * 60 * 1000) return;
     const data = this.load();
     const entry: HistoryEntry = { k: title ? stepKey(title) : "", u: units, ms: Math.round(ms), at: Date.now() };
+    if (!title && kind) entry.c = kind;
     for (const key of project ? [project, History.ALL] : [History.ALL]) {
       const list = (data.projects[key] ??= []);
       list.push(entry);
@@ -397,16 +455,31 @@ export class History {
     const data = this.load();
     const mine = project ? data.projects[project] ?? [] : [];
     const all = data.projects[History.ALL] ?? [];
-    const rates = (xs: HistoryEntry[]) => xs.map((e) => e.ms / e.u);
-    let perUnitMs: number | undefined;
-    if (mine.length >= 3) perUnitMs = median(rates(mine.slice(-60)));
-    else if (all.length >= 5) perUnitMs = median(rates(all.slice(-100)));
+    // Time per unit over a set of steps: total time ÷ total units. Step times vary a lot, and a
+    // task's length is the sum of its steps, so the few long ones must count (a median of
+    // step speeds says every task is quick).
+    const rate = (xs: HistoryEntry[]) => xs.reduce((a, e) => a + e.ms, 0) / xs.reduce((a, e) => a + e.u, 0);
+    const pool = mine.length >= 3 ? mine.slice(-60) : all.length >= 5 ? all.slice(-100) : [];
+    const perUnitMs = pool.length ? rate(pool) : undefined;
+    const kindOf = (e: HistoryEntry): StepKind | undefined => e.c ?? (e.k ? stepKind(e.k) : undefined);
+    const kindMs: Partial<Record<StepKind, number>> = {};
+    for (const kind of ["build", "test", "work"] as const) {
+      const own = mine.slice(-100).filter((e) => kindOf(e) === kind);
+      const any = all.slice(-200).filter((e) => kindOf(e) === kind);
+      let use: HistoryEntry[];
+      // The AI's own work goes at a similar pace everywhere, so other projects' steps count until
+      // this one has enough. A build or test run takes seconds in one repo and ten minutes in
+      // another: only this project's own runs say anything (one is already worth using).
+      if (kind === "work") use = own.length >= 5 ? own : any.length >= 3 ? any : [];
+      else use = project ? own : any.length >= 3 ? any : [];
+      if (use.length) kindMs[kind] = rate(use);
+    }
     // Per-step times only from this project: "Build and run tests" differs a lot between repos.
     const byKey = new Map<string, number[]>();
     for (const e of (project ? mine : all).slice(-200)) if (e.k) byKey.set(e.k, [...(byKey.get(e.k) ?? []), e.ms]);
     const stepMs: Record<string, number> = {};
     for (const [k, ms] of byKey) if (ms.length >= 2) stepMs[k] = Math.round(median(ms.slice(-10)));
-    return { perUnitMs, stepMs };
+    return { perUnitMs, kindMs, stepMs };
   }
 }
 
@@ -417,6 +490,8 @@ export interface AccuracyEntry {
   /** Total time the task took. */
   ms: number;
   steps: number;
+  /** Version of the estimator that made the estimates (absent: the first one). */
+  m?: number;
   /** w: share of work done when the estimate was made; e: (estimated − actual finish) ÷ time that was left. */
   points: { w: number; b: Prediction["basis"]; e: number }[];
 }
@@ -442,10 +517,10 @@ export class Accuracy {
       return [];
     }
     if (this.cal?.mtime === mtime) return this.cal.value;
-    const entries = this.load().slice(-200);
+    const entries = this.load().filter((en) => en.m === ESTIMATOR).slice(-200);
     const value: Calibration = [0, 1, 2, 3].map((b) => {
       const errs = entries
-        .map((en) => en.points.find((p) => bucketOf(p.w) === b && p.b !== "guess")?.e)
+        .map((en) => en.points.find((p) => bucketOf(p.w) === b && p.b !== "guess" && p.b !== "floor")?.e)
         .filter((e): e is number => typeof e === "number")
         .sort((a, z) => a - z);
       return errs.length ? { lo: percentile(errs, 0.2), hi: percentile(errs, 0.8), n: errs.length } : undefined;
@@ -473,7 +548,7 @@ export class Accuracy {
       .map(({ p, left }) => ({ w: p.w, b: p.basis, e: Math.round(((p.etaAt - end) / left) * 1000) / 1000 }));
     if (!points.length) return;
     const entries = this.load();
-    entries.push({ at: end, project: task.project, ms: end - task.startedAt, steps: task.steps.length, points });
+    entries.push({ at: end, project: task.project, ms: end - task.startedAt, steps: task.steps.length, m: ESTIMATOR, points });
     if (entries.length > Accuracy.MAX) entries.splice(0, entries.length - Accuracy.MAX);
     try {
       const tmp = `${this.file}.${process.pid}.tmp`;
@@ -486,7 +561,11 @@ export class Accuracy {
 }
 
 /** A plain-text table of how accurate past estimates were, by how far along the task was. */
-export function accuracyReport(entries: AccuracyEntry[]): string {
+export function accuracyReport(everything: AccuracyEntry[]): string {
+  const entries = everything.filter((en) => en.m === ESTIMATOR);
+  const older = everything.length - entries.length;
+  const olderNote = older ? `${older} earlier task${older === 1 ? " was" : "s were"} scored with an older estimator and ${older === 1 ? "isn't" : "aren't"} counted.\n` : "";
+  if (!entries.length && older) return `No tasks scored with this version's estimator yet. ${olderNote}`;
   if (!entries.length) return "No finished tasks scored yet. Accuracy is recorded when a task is finished with finish_task (or by the hooks).\n";
   const buckets: [string, (w: number) => boolean][] = [
     ["At the start", (w) => w === 0],
@@ -497,7 +576,7 @@ export function accuracyReport(entries: AccuracyEntry[]): string {
   const pct = (x: number) => `${Math.round(x * 100)}%`;
   const rows = buckets.map(([label, inB]) => {
     // One estimate per task per row (the first one), so long tasks don't count many times.
-    const errs = entries.map((en) => en.points.find((p) => inB(p.w))?.e).filter((e): e is number => e !== undefined);
+    const errs = entries.map((en) => en.points.find((p) => inB(p.w) && p.b !== "floor")?.e).filter((e): e is number => e !== undefined);
     if (!errs.length) return [label, "0", "–", "–", "–"];
     const typical = median(errs.map(Math.abs));
     const bias = median(errs);
@@ -515,6 +594,7 @@ export function accuracyReport(entries: AccuracyEntry[]): string {
     ...rows.map(line),
     "",
     "Error: how far off the finish time was, as a share of the time that was still left.",
+    ...(olderNote ? [olderNote.trim()] : []),
     "",
   ].join("\n");
 }
@@ -587,6 +667,11 @@ export class TaskStore {
       });
   }
 
+  /** Saves to this computer (local mode), so commands run through `task-eta-mcp run` can be seen. */
+  get local(): boolean {
+    return !!this.dir;
+  }
+
   private isLive(t: Task, now = Date.now(), all?: Task[]) {
     return t.status === "running" && this.view(t, now, all).status === "running";
   }
@@ -632,7 +717,7 @@ export class TaskStore {
    * running (a retry, or a new model picking the work back up), that task is returned
    * instead, with reused = true.
    */
-  create(title: string, steps: PlannedStep[], guessMinutes?: number, source?: string, session?: string): { task: Task; reused: boolean } {
+  create(title: string, steps: PlannedStep[], guessMinutes?: number, source?: string, session?: string, projectName?: string): { task: Task; reused: boolean } {
     this.prune();
     this.sync();
     const now = Date.now();
@@ -656,7 +741,10 @@ export class TaskStore {
       updatedAt: now,
       guessMinutes: guessMinutes && guessMinutes > 0 ? guessMinutes : undefined,
       source: source ? clip(source) : undefined,
-      project: this.project,
+      // The folder the app runs in when there is one; otherwise the name the AI gave (apps
+      // like Claude Desktop don't run in a project folder).
+      project: this.project ?? projectKey(projectName),
+      v: VERSION,
       ownerPid: this.dir && !this.noOwner ? process.pid : undefined,
       session,
       steps: planned,
@@ -759,11 +847,14 @@ export class TaskStore {
       this.history.record(task.project, step.title, units, now - step.startedAt);
       return;
     }
+    const kind = stepKind(step.title);
     const held = task.pendingRecord;
     // A burst: a near-instant tick right after a much longer one (a 1s step after a 1s step is just quick).
     const gap = held ? now - held.at : Infinity;
     if (held && gap < TIMING.burstMs && gap * 5 < held.ms) {
+      const heldKind = held.title ? stepKind(held.title) : held.kind;
       task.pendingRecord = { title: "", units: held.units + units, ms: held.ms + (now - held.at), at: now };
+      if (heldKind === kind) task.pendingRecord.kind = kind;
       return;
     }
     this.flushLearning(task);
@@ -774,7 +865,7 @@ export class TaskStore {
     const held = task.pendingRecord;
     if (!held) return;
     task.pendingRecord = undefined;
-    this.history?.record(task.project, held.title, held.units, held.ms);
+    this.history?.record(task.project, held.title, held.units, held.ms, held.kind);
   }
 
   addSteps(id: string | undefined, steps: PlannedStep[]): Task {
@@ -818,7 +909,7 @@ export class TaskStore {
     const snap = this.view(task);
     if (snap.status !== "running" || snap.left === 0 || snap.etaAt === null || snap.basis === "none") return false;
     const list = (task.predictions ??= []);
-    list.push({ at: Date.now(), w: Math.round(snap.workDone * 1000) / 1000, etaAt: snap.etaAt, basis: snap.basis });
+    list.push({ at: Date.now(), w: Math.round(snap.workDone * 1000) / 1000, etaAt: snap.etaAt, basis: snap.atLeast ? "floor" : snap.basis });
     // Keep the first estimate and the most recent ones.
     if (list.length > 60) list.splice(1, list.length - 60);
     return true;

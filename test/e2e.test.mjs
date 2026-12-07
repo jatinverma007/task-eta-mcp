@@ -31,7 +31,7 @@ async function exercise(client, { expectSource = true } = {}) {
   assert.ok(!s.isError, text(s));
   const id = snap(s).id;
   assert.equal(snap(s).basis, "guess");
-  assert.match(text(s), /0\/4 steps · ~2m 00s left \(initial guess\)/);
+  assert.match(text(s), /0\/4 steps · ~2m 00s left \(likely 50s–5m\) \(initial guess\)/);
 
   await sleep(300);
   const c1 = await call(client, "complete_step", { task_id: id, note: "ok" });

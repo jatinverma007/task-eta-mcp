@@ -39,7 +39,7 @@ The AI calls these tools while it works:
 
 | Tool | When the AI calls it |
 |---|---|
-| `start_task` | Before starting: a title, the planned steps (each optionally sized small / medium / large), and an optional rough guess in minutes |
+| `start_task` | Before starting: a title, the planned steps (each optionally sized small / medium / large), an optional rough guess in minutes, and an optional project name (for apps that don't run in a project folder) |
 | `complete_step` | After finishing each step (optionally with a note, or `skipped: true`). With `start: [4, 5, 6]` it also marks steps that begin now, such as subagents launched in parallel |
 | `add_steps` | When the work turns out bigger than planned |
 | `get_progress` | When you ask "how long is left?" |
@@ -69,7 +69,13 @@ Steps given as plain text count as medium, so plans without sizes work as before
 
 **A slow step pushes the finish time out; it never goes "over".** If a step takes longer than expected, the time left stays positive and grows with how long it has already run (a step that's been going twice as long as usual is probably not about to finish), and the card says *taking longer than expected*. The number doesn't jump: the countdown and the longer estimate meet smoothly.
 
-**The range is calibrated.** After about 8 finished tasks, the "likely 3–5m" range comes from how far off past estimates actually were at that point of a task (the same log as `stats`), not from a fixed rule.
+**Builds and test runs are timed separately from the AI's own work.** A step whose title says it's a build ("Release build", "Compile and archive") or a test run ("Simulator: payment flow", "Verify…", "Run the e2e tests") goes at a very different speed from reading and editing code. So each kind is timed from steps of its own kind: the ones finished in this task, and past ones in the same project. Five quick minutes of code changes no longer set the pace for the four simulator runs after them. Build and test times are never borrowed from another project, since a build takes seconds in one repo and ten minutes in the next.
+
+**When it knows only part of the answer, it says "at least".** If build or test steps are ahead and none has ever been timed in this project, the card shows a minimum (*14m+ · at least · no timing yet for test steps*) instead of pretending. After the first one finishes, it has a pace to go by.
+
+**Every estimate has a range.** "~7m left · likely 3m–15m": wide at the start, narrower near the end. Until this computer has scored 8 tasks, the width comes from replays of real tasks; after that, from how far off your own past estimates were at that point of a task (the same log as `stats`).
+
+**Projects for apps without a folder.** Claude Code and Codex start in your repo, so history is kept per folder. Apps like Claude Desktop don't, so the AI can pass `project: "My App"` to `start_task`, and that app's builds stop being mixed with every other task's.
 
 It's an estimate, not a promise: it gets better as steps finish and as it sees the same commands again, and it depends on the AI sizing steps honestly.
 
@@ -231,7 +237,7 @@ In remote mode, task ids are random and listing all tasks is always turned off, 
 
 The AI decides when to use tools, and some apps don't pass task-eta's built-in instructions to the model. The most reliable way is to say it: *"Use task-eta to track this: …"*. To make it automatic, add this to your instructions (`~/.codex/AGENTS.md` for Codex, `~/.claude/CLAUDE.md` for Claude Code, your profile preferences in the Claude apps, custom instructions in ChatGPT):
 
-> For any task with 3 or more steps, use the task-eta tools: call `start_task` with your planned steps (sized small, medium or large) first, `complete_step` with the task_id after each step, and `finish_task` at the end. If the plan changes, update the same task instead of starting a new one.
+> For any task with 3 or more steps, use the task-eta tools: call `start_task` with your planned steps (sized small, medium or large) and the project name first, `complete_step` with the task_id after each step, and `finish_task` at the end. If the plan changes, update the same task instead of starting a new one.
 
 ## How accurate is it?
 
@@ -251,7 +257,9 @@ Under 1/3 done       21            ±31%      10 of 21       too short
 Over 2/3 done        20            ±11%      17 of 20     about right
 ```
 
-*(Example output.)* The error is how far off the finish time was, as a share of the time that was still left. Only tasks finished with `finish_task` (or by the hooks) are scored.
+*(Example output.)* The error is how far off the finish time was, as a share of the time that was still left. Only tasks finished with `finish_task` (or by the hooks) are scored. Scores are kept per version of the estimator: after an upgrade that changes how time left is worked out (1.5.1 did), the table starts again, and "at least" figures aren't scored as estimates.
+
+To try an estimator change against your own tasks before trusting it, clone the repo and run `npm run build && npm run replay -- ~/.task-eta/tasks`. It replays every saved task with the clock set to when each step was really reported and shows what the estimate would have said. Nothing in the folder is changed.
 
 ## Options
 
@@ -297,7 +305,7 @@ Over 2/3 done        20            ±11%      17 of 20     about right
 
 - **Local mode** saves task titles, step names and notes as JSON files in `~/.task-eta/tasks` on your computer, and serves the dashboard only to your own machine. Nothing is sent anywhere else. Tasks older than 24 hours are deleted. Step titles and times (not notes) are also kept in `~/.task-eta/tasks/.history.json`, the last 300 per project, to learn how long work takes. Delete that file to reset the learning. Scores of past estimates (times and errors, no titles) are kept in `~/.task-eta/tasks/.accuracy.json`, the last 500 tasks. Command times are kept in `~/.task-eta/tasks/.commands.json` (the last 600): a short command name such as `xcodebuild scheme=App configuration=Release archive`, the folder, how long it took and how many lines it printed, never its output or arguments beyond that name. Commands running right now have a small file each in `~/.task-eta/tasks/.live/`. With hooks, the Claude Code session id is stored only as a hash.
 - **Remote mode** keeps tasks in the server's memory only; see the note above about links.
-- **Cost:** with [hooks](#claude-code-without-tool-calls-hooks), no task-eta tools are added and the AI makes no task-eta calls (Claude Code's own task tools and a one-line reminder take some context). With the MCP server, about 740 tokens of tool definitions per request while task-eta is installed, and about 25–40 tokens per tool call. A typical 8-step task uses roughly 260 tokens of replies. The full task data for the in-chat card is sent in `_meta`, which apps give to their UI, not to the model.
+- **Cost:** with [hooks](#claude-code-without-tool-calls-hooks), no task-eta tools are added and the AI makes no task-eta calls (Claude Code's own task tools and a one-line reminder take some context). With the MCP server, about 730 tokens of tool definitions per request while task-eta is installed, and about 25–50 tokens per tool call (a reply before a build or test step adds a one-line tip on running it through `task-eta-mcp run`). A typical 8-step task uses roughly 260 tokens of replies. The full task data for the in-chat card is sent in `_meta`, which apps give to their UI, not to the model.
 
 ## Uninstall
 

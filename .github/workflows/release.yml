@@ -1,5 +1,5 @@
 # Publishes a release: to npm (trusted publishing, with provenance), then to the MCP Registry.
-# Trigger: publish a GitHub release whose tag matches package.json, e.g. `gh release create v1.5.0`.
+# Trigger: publish a GitHub release whose tag matches package.json, e.g. `gh release create v1.5.1`.
 # One-time setup on npmjs.com: task-eta-mcp → Settings → Trusted Publisher → GitHub Actions,
 # user jatinverma007, repository task-eta-mcp, workflow release.yml. No npm token is stored in GitHub.
 name: Release

@@ -1,6 +1,6 @@
 {
   "name": "task-eta-mcp",
-  "version": "1.5.0",
+  "version": "1.5.1",
   "mcpName": "io.github.jatinverma007/task-eta-mcp",
   "description": "MCP server and Claude Code hooks that show elapsed time, steps done and estimated time left for AI agent tasks. Works with Claude Code, Codex, Claude, ChatGPT, Cursor and any MCP client.",
   "scripts": {
@@ -8,6 +8,7 @@
     "start": "node dist/index.js",
     "start:http": "node dist/index.js --http",
     "test": "node --test test/*.test.mjs",
+    "replay": "node scripts/replay.mjs",
     "prepublishOnly": "npm run build && npm test"
   },
   "keywords": [

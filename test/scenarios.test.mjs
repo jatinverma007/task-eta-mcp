@@ -166,24 +166,18 @@ test("a long first step isn't called stalled too early", () => {
   assert.equal(snapshot(t, S + 31 * 60_000).stalled, true);
 });
 
-test("uneven step times give a likely range; even ones don't", () => {
-  const paused = task([
-    { title: "1", status: "done", completedAt: S + 60_000 },
-    { title: "2", status: "done", completedAt: S + 60_000 + 20 * 60_000 },
-    { title: "3", status: "pending" },
-    { title: "4", status: "pending" },
-  ], { updatedAt: S + 21 * 60_000 });
-  const p = snapshot(paused, S + 21 * 60_000);
-  assert.ok(p.rangeLowAt !== undefined && p.rangeHighAt !== undefined);
-  assert.equal(Math.round((p.rangeLowAt - p.now) / 60_000), 2, "low end: two 1-minute steps");
-  assert.match(p.statusLine, /likely 2m 00s–40m 00s/);
-
-  const even = task([
-    { title: "1", status: "done", completedAt: S + 60_000 },
-    { title: "2", status: "done", completedAt: S + 121_000 },
-    { title: "3", status: "pending" },
-  ], { updatedAt: S + 121_000 });
-  assert.equal(snapshot(even, S + 121_000).rangeLowAt, undefined);
+test("every estimate comes with a likely range, wide early and narrower near the end", () => {
+  const at = (doneCount) => {
+    const steps = [1, 2, 3, 4, 5, 6].map((n) => (n <= doneCount ? { title: String(n), status: "done", completedAt: S + n * 60_000 } : { title: String(n), status: "pending" }));
+    const now = S + doneCount * 60_000;
+    const s = snapshot(task(steps, { updatedAt: now }), now);
+    return { s, low: (s.rangeLowAt - now) / s.remainingMs, high: (s.rangeHighAt - now) / s.remainingMs };
+  };
+  const early = at(1);
+  const late = at(5);
+  assert.ok(early.low < 1 && early.high > 1, "the estimate sits inside its range");
+  assert.ok(early.high - early.low > late.high - late.low, "the range narrows as work gets done");
+  assert.match(early.s.statusLine, /~5m 00s left \(likely 2m–10m\)/);
 });
 
 test("remote mode behind a tunnel accepts the public URL's host, nothing else", async () => {

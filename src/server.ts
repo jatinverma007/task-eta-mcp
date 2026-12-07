@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { McpServer } from "@modelcontextprotocol/server";
 import { registerAppResource, registerAppTool, RESOURCE_MIME_TYPE } from "@modelcontextprotocol/ext-apps/server";
 import { z } from "zod";
-import { AmbiguousTaskError, type TaskStore } from "./store.js";
+import { AmbiguousTaskError, stepKind, type TaskStore } from "./store.js";
 
 export const NAME = "task-eta";
 export { VERSION } from "./version.js";
@@ -13,11 +13,10 @@ export const SNAPSHOT_META = "task-eta/snapshot";
 
 // Kept short on purpose: instructions and tool descriptions are sent with every request.
 export const INSTRUCTIONS = `task-eta shows the user an ETA for multi-step work (3+ steps).
-1. start_task with a title and planned steps. Size steps: small, medium (default), large (builds, test runs).
+1. start_task with a title, planned steps and project (repo name). Size steps: small, medium (default), large (builds, test runs).
 2. After each step, complete_step with the task_id. Always pass task_id.
 3. Plan changed? add_steps, or complete_step with skipped=true, on the same task. Don't start a second task for the same work.
 Launching subagents? complete_step with start=[their step numbers], then complete each as it returns.
-Long build or test in a shell? Run it as: npx -y task-eta-mcp run --task <task_id> -- <command> (live progress, same output and exit code).
 4. When done, finish_task (outcome "cancelled" if stopped early).
 Lost the task_id? get_progress with no id lists running tasks.`;
 
@@ -55,7 +54,12 @@ export function createServer({ store, dashboardUrl }: ServerOptions): McpServer 
     const snap = store.view(task);
     const parts = [snap.statusLine.replace(/^⏱ /, "")];
     if (snap.status === "running" && snap.parallel) parts.push(`${snap.parallel} steps running at once`);
-    else if (snap.status === "running" && snap.currentStep) parts.push(`next: ${snap.currentStep}`);
+    else if (snap.status === "running" && snap.currentStep) {
+      parts.push(`next: ${snap.currentStep}`);
+      // Builds and test runs are where estimates go wrong; measured live, they don't.
+      if (store.local && !snap.commands.length && stepKind(snap.currentStep) !== "work")
+        parts.push(`tip: prefix its long shell command with "npx -y task-eta-mcp run --task ${snap.id} --" for a live estimate`);
+    }
     if (extra) parts.unshift(extra);
     return { content: [{ type: "text" as const, text: parts.join(" · ") }], _meta: { [SNAPSHOT_META]: snap } };
   };
@@ -79,13 +83,14 @@ export function createServer({ store, dashboardUrl }: ServerOptions): McpServer 
         title: z.string().min(1),
         steps: stepList.describe("In order. String or {title, size}."),
         estimated_minutes: z.number().positive().max(24 * 60).optional().describe("Optional rough total."),
+        project: z.string().max(80).optional().describe("Repo or app name."),
       }),
       annotations: writes,
       _meta: ui,
     },
-    async ({ title, steps, estimated_minutes }) => {
+    async ({ title, steps, estimated_minutes, project }) => {
       try {
-        const { task, reused } = store.create(title, steps, estimated_minutes, server.server.getClientVersion()?.name);
+        const { task, reused } = store.create(title, steps, estimated_minutes, server.server.getClientVersion()?.name, undefined, project);
         const base = dashboardUrl?.();
         const lead = `${reused ? "already started, continuing · " : ""}task_id: ${task.id}${base ? ` · live: ${base}/t/${task.id}` : ""}`;
         return reply(task, lead);

@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.5.1
+Estimates for long tasks were several times too short: on replays of real tasks of 10 to 30 minutes, 13 of 15 estimates were under half the real time left. The cause: a few fast steps of reading and editing set the pace for the builds and test runs after them.
+- **Builds and test runs are timed on their own.** Steps are sorted by title into builds, test runs (tests, simulator, verify, lint…) and other work, and each kind is estimated from finished steps of that kind, in this task and in the same project's past. Build and test times from other projects are never used.
+- **"At least" when part of the answer is unknown.** With build or test steps ahead that have never been timed in this project, the time left is shown as a minimum ("14m+ · at least · no timing yet for test steps"), and such a step waits 30 minutes before **No updates**.
+- **Past speed is total time over total work**, not the median step: the rare long step is what makes a task long.
+- **`start_task` takes `project`** (a repo or app name) for apps that don't run in a project folder, such as Claude Desktop, so their history is kept per project too.
+- **Every estimate has a range** from the first step ("likely 3m–15m", rounded), sized from replays of real tasks until 8 of your own are scored. Estimates are scored per estimator version, so `stats` and the range start fresh with this release.
+- A reply whose next step is a build or test adds a one-line tip to run it through `task-eta-mcp run` (the line was removed from the always-sent instructions, so requests are slightly smaller).
+- An estimate resting on the AI's own up-front guess is labelled *initial guess*. Saved tasks record the task-eta version.
+- `npm run replay -- <tasks folder>` replays saved tasks through the estimator and scores it (for contributors).
+- Trade-off: short tasks in a project with little history are now more often estimated too long at the start, and corrected as steps finish.
+
 ## 1.5.0
 The estimate no longer counts down past zero into "+37s over". A redesign of how time left is worked out:
 - **No number without evidence.** A few seconds of quick steps no longer predict a heavier step after them (two 2-second checks said a release build would take 12 seconds). Until there are about 45 seconds of real work, past runs, or a command being measured, the card says *Measuring…*, and `get_progress` says "measuring, no estimate yet".

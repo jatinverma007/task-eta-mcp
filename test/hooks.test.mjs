@@ -181,8 +181,10 @@ test("hooks-install merges into existing settings, upgrades old entries, and uni
 
 test("display helpers: skipped steps leave the total, ranges, app names", () => {
   assert.equal(planned({ total: 5, skipped: 1 }), 4);
-  assert.equal(rangeText(0, 29_000), "up to 29s");
-  assert.equal(rangeText(5_000, 29_000), "likely 5s–29s");
+  assert.equal(rangeText(0, 29_000), "up to 30s");
+  assert.equal(rangeText(5_000, 29_000), "likely 5s–30s");
+  assert.equal(rangeText(170_000, 16 * 60_000), "likely 3m–15m", "range ends are rounded: no false precision");
+  assert.equal(rangeText(40 * 60_000, 95 * 60_000), "likely 40m–1h 40m");
   assert.equal(sourceLabel("local-agent-mode-task-eta"), "Claude");
   assert.equal(sourceLabel(HOOK_SOURCE), "Claude Code (hooks)");
   assert.equal(sourceLabel("claude-code"), "Claude Code");

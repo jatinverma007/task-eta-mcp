@@ -1,4 +1,4 @@
-import { formatDuration, planned, planRemaining, rangeText, remainingText, SIZE_WEIGHT, sourceLabel, stepLeft, type Snapshot, type StepView } from "../src/format.js";
+import { formatDuration, planned, planRemaining, rangeText, remainingText, unmeasuredText, SIZE_WEIGHT, sourceLabel, stepLeft, type Snapshot, type StepView } from "../src/format.js";
 
 const clock = (t: number) => new Date(t).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
 
@@ -53,7 +53,7 @@ export class TaskView {
     this.skew = snap.now - Date.now();
     // Only rebuild the markup when something visible changed, so expanded rows stay open.
     const cmds = (snap.commands ?? []).map((c) => [c.label, c.startedAt, c.fraction === null ? null : Math.round(c.fraction * 50), c.expectMs === null ? null : Math.round(c.expectMs / 5000)]);
-    const key = JSON.stringify([snap.status, snap.steps, snap.title, snap.plan, snap.basis, snap.stalled, snap.rangeLowAt, snap.rangeHighAt, cmds]);
+    const key = JSON.stringify([snap.status, snap.steps, snap.title, snap.plan, snap.basis, snap.stalled, snap.rangeLowAt, snap.rangeHighAt, snap.atLeast, cmds]);
     if (key !== this.renderedKey) {
       this.renderedKey = key;
       this.render();
@@ -93,7 +93,7 @@ export class TaskView {
     if (big) {
       if (s.left === 0) big.textContent = "Wrapping up";
       else if (remaining === null) big.textContent = "Measuring…";
-      else big.textContent = `~${formatDuration(remaining)}`;
+      else big.textContent = s.atLeast?.length ? `${formatDuration(remaining)}+` : `~${formatDuration(remaining)}`;
       big.classList.toggle("over", false);
       big.classList.toggle("soft", s.left === 0 || remaining === null);
     }
@@ -101,17 +101,23 @@ export class TaskView {
     const cur = s.currentLeftMs !== null && s.currentLeftMs !== undefined && s.plan === null ? s.currentLeftMs - (now - s.now) : null;
     if (s.left === 0) label = "all steps done";
     else if (remaining === null) label = cur !== null && cur > 0 ? `this step ~${formatDuration(cur)} left; the rest once its pace is known` : "no estimate until there's enough to measure";
-    else if (overrun) label = s.parallel ? `left · taking longer than expected · ${s.parallel} running at once` : "left · taking longer than expected";
-    else if (s.basis === "live") label = s.parallel ? `left · measured live · ${s.parallel} running at once` : "left · measured live";
-    else if (s.parallel) label = `left · ${s.parallel} steps running at once`;
-    else if (s.basis === "guess") label = "left · initial guess";
-    else if (s.basis === "history") label = "left · from past runs";
-    else if (s.rangeLowAt !== undefined && s.rangeHighAt !== undefined)
-      label = `left · ${rangeText(s.rangeLowAt - now, s.rangeHighAt - now)}`;
+    else {
+      // "left · likely 3m–15m · from past runs"
+      const parts = ["left"];
+      if (s.atLeast?.length) parts[0] = `at least · ${unmeasuredText(s.atLeast)}`;
+      else if (s.rangeLowAt !== undefined && s.rangeHighAt !== undefined && s.rangeHighAt > now) parts.push(rangeText(s.rangeLowAt - now, s.rangeHighAt - now));
+      if (overrun) parts.push("taking longer than expected");
+      else if (s.basis === "live") parts.push("measured live");
+      else if (s.basis === "guess") parts.push("initial guess");
+      else if (s.basis === "history") parts.push("from past runs");
+      if (s.parallel) parts.push(`${s.parallel} running at once`);
+      label = parts.join(" · ");
+    }
     set(".remaining-label", label);
     set(".elapsed", formatDuration(now - s.startedAt));
-    set(".eta-label", "Finish at");
-    set(".eta", s.left > 0 && etaAt !== null ? `~${clock(etaAt - this.skew)}` : "—");
+    const floor = !!s.atLeast?.length && remaining !== null && s.left > 0;
+    set(".eta-label", floor ? "Not before" : "Finish at");
+    set(".eta", s.left > 0 && etaAt !== null ? `${floor ? "" : "~"}${clock(etaAt - this.skew)}` : "—");
     // Commands measured live: their own progress, or their time against their usual time.
     this.el.querySelectorAll<HTMLElement>(".cmd[data-started]").forEach((row) => {
       const started = Number(row.dataset.started);

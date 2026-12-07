@@ -26,6 +26,8 @@ export interface Step {
 export interface PendingRecord {
   /** Empty for a burst: only the combined rate is learned, not a time per step title. */
   title: string;
+  /** For a burst: the kind its steps share, if they do. */
+  kind?: StepKind;
   units: number;
   ms: number;
   /** When the latest step in it finished. */
@@ -38,7 +40,7 @@ export interface Prediction {
   /** Share of the work done then, 0–1. */
   w: number;
   etaAt: number;
-  basis: "measured" | "history" | "guess" | "live";
+  basis: "measured" | "history" | "guess" | "live" | "floor";
 }
 
 export interface Task {
@@ -52,8 +54,10 @@ export interface Task {
   guessMinutes?: number;
   /** Name of the app that started the task, e.g. "claude-ai" or "codex-mcp-client". */
   source?: string;
-  /** Folder the AI app was started in (local mode), so timings are learned per project. */
+  /** Folder the AI app was started in (local mode), or the project name the AI gave, so timings are learned per project. */
   project?: string;
+  /** task-eta version that started the task. */
+  v?: string;
   /** Process that owns the task (local mode), to notice when its app has closed. */
   ownerPid?: number;
   /** Hashed app session id, for tasks tracked by hooks rather than tool calls. */
@@ -107,6 +111,11 @@ export interface Snapshot {
   plan: LivePlan | null;
   /** A running step has taken longer than expected. */
   overrun: boolean;
+  /**
+   * The time left is a minimum: these kinds of step are still ahead and nothing is known yet
+   * about how long they take here (no past runs, none finished in this task).
+   */
+  atLeast?: Exclude<StepKind, "work">[];
   /** Time left for the step(s) running now, when that's known but the rest isn't yet. */
   currentLeftMs: number | null;
   /** Commands running now for this task (builds, tests), measured live. */
@@ -140,7 +149,33 @@ export const planned = (s: Pick<Snapshot, "total" | "skipped">) => s.total - s.s
 
 /** "likely 1m–3m", or "up to 3m" once the early end of the window has passed. */
 export function rangeText(lowMs: number, highMs: number): string {
-  return lowMs < 1000 ? `up to ${formatDuration(highMs)}` : `likely ${formatDuration(lowMs)}–${formatDuration(highMs)}`;
+  return lowMs < 1000 ? `up to ${formatRough(highMs)}` : `likely ${formatRough(lowMs)}–${formatRough(highMs)}`;
+}
+
+/** A duration without false precision, for the ends of a range: 45s, 7m, 25m, 1h 20m. */
+export function formatRough(ms: number): string {
+  const s = Math.max(0, ms / 1000);
+  if (s < 55) return `${Math.max(5, Math.round(s / 5) * 5)}s`;
+  if (s < 600) return `${Math.max(1, Math.round(s / 60))}m`;
+  if (s < 3300) return `${Math.round(s / 300) * 5}m`;
+  const m = Math.round(s / 600) * 10;
+  return m % 60 ? `${Math.floor(m / 60)}h ${m % 60}m` : `${m / 60}h`;
+}
+
+/**
+ * Kinds of step that run at very different speeds. Builds and test runs are the computer
+ * working; everything else is mostly the AI reading and writing. A quick run of the second
+ * kind says little about how long the first will take, so each is timed separately.
+ */
+export type StepKind = "build" | "test" | "work";
+const KIND_WORDS: Record<string, Exclude<StepKind, "work">> = {};
+for (const w of "build builds rebuild compile compiles archive bundle deploy install xcodebuild gradle docker".split(" ")) KIND_WORDS[w] = "build";
+for (const w of "test tests testing simulator emulator verify verification e2e qa regression lint typecheck smoke benchmark".split(" ")) KIND_WORDS[w] = "test";
+
+/** The kind of a step, from its title (the first telling word wins: "Build and run tests" is a build). */
+export function stepKind(title: string): StepKind {
+  for (const w of stepKey(title).split(" ")) if (KIND_WORDS[w]) return KIND_WORDS[w];
+  return "work";
 }
 
 /** Steps running now (each with when it started and how long it should take), plus the work after them. */
@@ -176,7 +211,12 @@ export function planRemaining(p: LivePlan, now: number): number {
   return Math.round(running + p.after);
 }
 
-type RemainingInput = Pick<Snapshot, "status" | "remainingMs" | "basis" | "left" | "stalled" | "idleMs"> & Partial<Pick<Snapshot, "overrun" | "currentLeftMs" | "commands">> & { rangeLowMs?: number | null; rangeHighMs?: number | null };
+/** "no timing yet for build and test steps" */
+export function unmeasuredText(kinds: string[]): string {
+  return `no timing yet for ${kinds.join(" and ")} steps`;
+}
+
+type RemainingInput = Pick<Snapshot, "status" | "remainingMs" | "basis" | "left" | "stalled" | "idleMs"> & Partial<Pick<Snapshot, "overrun" | "currentLeftMs" | "commands" | "atLeast">> & { rangeLowMs?: number | null; rangeHighMs?: number | null };
 
 export function remainingText(s: RemainingInput): string {
   if (s.status === "done") return "finished";
@@ -188,6 +228,7 @@ export function remainingText(s: RemainingInput): string {
     if (s.currentLeftMs != null) return `this step ~${formatDuration(s.currentLeftMs)} left, the rest not estimated yet`;
     return "measuring, no estimate yet";
   }
+  if (s.atLeast?.length) return `at least ${formatDuration(s.remainingMs)} left (${unmeasuredText(s.atLeast)})`;
   const range = s.rangeLowMs != null && s.rangeHighMs != null ? ` (${rangeText(s.rangeLowMs, s.rangeHighMs)})` : "";
   const why = s.overrun ? " (taking longer than expected)" : s.basis === "live" ? " (measured live)" : s.basis === "guess" ? " (initial guess)" : s.basis === "history" ? " (from past runs)" : "";
   return `~${formatDuration(s.remainingMs)} left${range}${why}`;
@@ -240,8 +281,9 @@ export function similarKey(key: string, known: Iterable<string>): string | undef
   return best?.k;
 }
 
-/** What past runs say about speed: per size unit, and per step title (both medians, in ms). */
+/** What past runs say about speed: per size unit (overall and per kind of step), and per step title, in ms. */
 export interface HistoryStats {
   perUnitMs?: number;
+  kindMs?: Partial<Record<StepKind, number>>;
   stepMs?: Record<string, number>;
 }
