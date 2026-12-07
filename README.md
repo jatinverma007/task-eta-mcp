@@ -59,9 +59,19 @@ Steps given as plain text count as medium, so plans without sizes work as before
 
 **Parallel work:** when the AI launches several steps at once (subagents, one per module, say), it passes their numbers in `start`. The card then shows "4 steps running at once" with a timer on each, the estimate assumes they finish together (when the slowest one should), and it waits longer before showing **No updates**, since subagents often report nothing for a while. Steps the AI ticks off in a quick burst after a long wait are learned as one block of work, so past runs don't teach it that one module takes 18 minutes and the rest none.
 
-**It learns from past runs, per project.** Every finished step's time is saved on your computer under the folder the AI app was started in. Next time, the estimate starts from how fast work usually goes in that project instead of "Estimating…", and a step done at least twice before ("Build and run tests") uses its usual time. As real steps finish, the current run takes over. Apps that don't start in a project folder (like Claude Desktop) share one general history. If the AI gave a rough guess up front, it's only used when there's no history yet. If a step runs long, the view shows how far over the estimate it is. The progress bar fills by work done, not step count.
+**It learns from past runs, per project.** Every finished step's time is saved on your computer under the folder the AI app was started in. Next time, the estimate starts from how fast work usually goes in that project, and a step done before ("Build and run tests", or "Release build: after CocoaPods removal" for "Release build: with CocoaPods") uses its usual time. As real steps finish, the current run takes over. Apps that don't start in a project folder (like Claude Desktop) share one general history. If the AI gave a rough guess up front, it's only used when there's no history yet. The progress bar fills by work done, not step count.
 
-It's an estimate, not a promise: it's rough after the first step, gets better as more steps finish, and depends on the AI sizing steps honestly.
+**It measures the slow work itself.** Builds, test runs and installs are where estimates usually go wrong: two quick steps say nothing about a 4-minute archive. So task-eta watches the commands:
+- Run a command through `task-eta-mcp run -- <command>` and its progress is read from its own output (`[412/800]`, `51%`), shown on the card, and used for the time left. Output and exit code are passed through unchanged.
+- With the Claude Code [hooks](#claude-code-without-tool-calls-hooks), every shell command Claude runs is timed. The next `xcodebuild … archive` or `npm test` in that project is expected to take its usual time, even when the step around it has a new name. With `hooks-install --live`, builds and tests also go through `run` automatically.
+
+**It doesn't show a number it can't back.** With only a few seconds of quick steps behind it and a heavier step ahead, the card says *Measuring…* instead of guessing. Once there's enough to go on (about 45 seconds of work, past runs, or a command being measured), the number appears.
+
+**A slow step pushes the finish time out; it never goes "over".** If a step takes longer than expected, the time left stays positive and grows with how long it has already run (a step that's been going twice as long as usual is probably not about to finish), and the card says *taking longer than expected*. The number doesn't jump: the countdown and the longer estimate meet smoothly.
+
+**The range is calibrated.** After about 8 finished tasks, the "likely 3–5m" range comes from how far off past estimates actually were at that point of a task (the same log as `stats`), not from a fixed rule.
+
+It's an estimate, not a promise: it gets better as steps finish and as it sees the same commands again, and it depends on the AI sizing steps honestly.
 
 ## When things go wrong
 
@@ -135,7 +145,9 @@ Then restart Claude Code. `hooks-install` keeps your other settings and hooks, s
 What `hooks-install` sets up:
 - **Claude Code's task list is turned on** (`CLAUDE_CODE_ENABLE_TODO_TOOLS=1`). On models newer than Opus 4.7, Sonnet 4.6 and Haiku 4.5, Claude Code [leaves the task tools out by default](https://code.claude.com/docs/en/tools-reference#task-tool-availability), and Claude keeps its plan in its head. Without the task list there's nothing for the hooks to follow. If you've set this variable to something else yourself, it's left alone.
 - **A one-line reminder when a session starts**, asking Claude to create a task per step for work with 3 or more steps and to complete them as it goes.
-- **Hooks** on the `TaskCreated`, `TaskCompleted`, `Stop` and `SessionEnd` events, plus one `PostToolUse` hook that watches two tools: `TaskUpdate` (a task marked in progress starts its step; a deleted one is shown as skipped) and `TodoWrite` (sessions with `CLAUDE_CODE_ENABLE_TASKS=0`).
+- **Hooks** on the `TaskCreated`, `TaskCompleted`, `Stop` and `SessionEnd` events, plus `PostToolUse` for three tools: `TaskUpdate` (a task marked in progress starts its step; a deleted one is shown as skipped), `TodoWrite` (sessions with `CLAUDE_CODE_ENABLE_TASKS=0`) and `Bash` (how long each command took, so the next run of the same build or test has a known length). A `PreToolUse` hook on `Bash` shows the running command on the card. Commands that fail or are interrupted aren't learned from.
+
+**Live progress for builds and tests (opt-in):** `task-eta-mcp hooks-install --live` also runs builds, tests and installs (`xcodebuild`, `swift build`, `npm test`, `gradle`, `cargo`, `pod install`, `docker build` and similar) through `task-eta-mcp run`, which shows their progress on the card. Only the slow part of a command line is changed (`cd ios && <run> -- xcodebuild … | xcpretty`), and lines using `$(…)`, here-documents or background jobs are left alone. task-eta never approves commands: Claude Code checks the changed command against your permission rules as usual, so a command you had allowed by prefix (`Bash(npm test:*)`) may ask again. That's why it's off by default.
 
 What you'll see:
 - Claude's tasks in a session become one task-eta task called "Claude Code in *your folder*".
@@ -143,7 +155,7 @@ What you'll see:
 - Ending the session (`/exit`, `/clear`) closes the task, as stopped if steps were left.
 - Short jobs may have no card at all: Claude still decides when a task list is worth making. Asking for one helps: *"Use your task list for this."*
 
-Cost: no task-eta tools are added, but the task tools themselves take some context, plus about 50 tokens for the reminder per session. Use hooks or the MCP server in Claude Code, not both: with both, a task the AI also reports shows up twice. The hooks only know the steps, not their sizes, so every step counts as medium.
+Cost: no task-eta tools are added, but the task tools themselves take some context, plus about 50 tokens for the reminder per session. Use hooks or the MCP server in Claude Code, not both: with both, a task the AI also reports shows up twice. The hooks only know the steps, not their sizes, so every step counts as medium. Each shell command Claude runs gets two short hook runs (about 0.15 s each with the global install), which is how command times are learned.
 
 ### Claude Desktop
 
@@ -250,6 +262,8 @@ Over 2/3 done        20            ±11%      17 of 20     about right
 | `hooks-install`, `hooks-uninstall` (commands) | — | Add or remove the Claude Code [hooks](#claude-code-without-tool-calls-hooks) in `~/.claude/settings.json`; with `--project`, in `./.claude/settings.json` |
 | `hooks-config` (command) | — | Print the hook settings instead of installing them |
 | `hook` (command) | — | Run by Claude Code for each hook event; reads the event from stdin |
+| `run -- <command>` (command) | — | Run a command and show its progress on the task it belongs to (`--task <id>` or `TASK_ETA_TASK`; otherwise the running task in that folder, or the only running task). Output and exit code are passed through |
+| `--live` | off | `hooks-install` / `hooks-config`: also run builds and tests through `run` |
 | `TASK_ETA_DEBUG=1` | off | `hook`: print what each event changed, to stderr |
 | `--http` | off | Remote mode: Streamable HTTP at `/mcp` |
 | `--port`, `PORT` / `TASK_ETA_PORT` | 3000 remote, 4545 dashboard | Port |
@@ -281,7 +295,7 @@ Over 2/3 done        20            ±11%      17 of 20     about right
 
 ## Privacy and cost
 
-- **Local mode** saves task titles, step names and notes as JSON files in `~/.task-eta/tasks` on your computer, and serves the dashboard only to your own machine. Nothing is sent anywhere else. Tasks older than 24 hours are deleted. Step titles and times (not notes) are also kept in `~/.task-eta/tasks/.history.json`, the last 300 per project, to learn how long work takes. Delete that file to reset the learning. Scores of past estimates (times and errors, no titles) are kept in `~/.task-eta/tasks/.accuracy.json`, the last 500 tasks. With hooks, the Claude Code session id is stored only as a hash.
+- **Local mode** saves task titles, step names and notes as JSON files in `~/.task-eta/tasks` on your computer, and serves the dashboard only to your own machine. Nothing is sent anywhere else. Tasks older than 24 hours are deleted. Step titles and times (not notes) are also kept in `~/.task-eta/tasks/.history.json`, the last 300 per project, to learn how long work takes. Delete that file to reset the learning. Scores of past estimates (times and errors, no titles) are kept in `~/.task-eta/tasks/.accuracy.json`, the last 500 tasks. Command times are kept in `~/.task-eta/tasks/.commands.json` (the last 600): a short command name such as `xcodebuild scheme=App configuration=Release archive`, the folder, how long it took and how many lines it printed, never its output or arguments beyond that name. Commands running right now have a small file each in `~/.task-eta/tasks/.live/`. With hooks, the Claude Code session id is stored only as a hash.
 - **Remote mode** keeps tasks in the server's memory only; see the note above about links.
 - **Cost:** with [hooks](#claude-code-without-tool-calls-hooks), no task-eta tools are added and the AI makes no task-eta calls (Claude Code's own task tools and a one-line reminder take some context). With the MCP server, about 740 tokens of tool definitions per request while task-eta is installed, and about 25–40 tokens per tool call. A typical 8-step task uses roughly 260 tokens of replies. The full task data for the in-chat card is sent in `_meta`, which apps give to their UI, not to the model.
 
@@ -305,6 +319,7 @@ src/store.ts      Tasks, steps and the estimate
 src/server.ts     MCP tools, instructions and the in-chat widget resource
 src/web.ts        Live dashboard routes
 src/hooks.ts      Claude Code hooks adapter, hooks-install / hooks-uninstall
+src/live.ts       Commands measured live: fingerprints, progress from output, the run wrapper
 src/index.ts      Command line: local (stdio) and remote (HTTP) modes
 ui/               Browser views: in-chat widget (MCP Apps) and dashboard
 scripts/          Bundles the browser views into single HTML files (npm run build)

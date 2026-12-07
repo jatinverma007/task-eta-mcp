@@ -1,4 +1,4 @@
-import { formatDuration, planned, rangeText, remainingText, SIZE_WEIGHT, sourceLabel, type Snapshot, type StepView } from "../src/format.js";
+import { formatDuration, planned, planRemaining, rangeText, remainingText, SIZE_WEIGHT, sourceLabel, stepLeft, type Snapshot, type StepView } from "../src/format.js";
 
 const clock = (t: number) => new Date(t).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
 
@@ -52,7 +52,8 @@ export class TaskView {
     this.snap = snap;
     this.skew = snap.now - Date.now();
     // Only rebuild the markup when something visible changed, so expanded rows stay open.
-    const key = JSON.stringify([snap.status, snap.steps, snap.title, snap.etaAt, snap.basis, snap.stalled, snap.rangeLowAt, snap.rangeHighAt]);
+    const cmds = (snap.commands ?? []).map((c) => [c.label, c.startedAt, c.fraction === null ? null : Math.round(c.fraction * 50), c.expectMs === null ? null : Math.round(c.expectMs / 5000)]);
+    const key = JSON.stringify([snap.status, snap.steps, snap.title, snap.plan, snap.basis, snap.stalled, snap.rangeLowAt, snap.rangeHighAt, cmds]);
     if (key !== this.renderedKey) {
       this.renderedKey = key;
       this.render();
@@ -68,7 +69,11 @@ export class TaskView {
     const s = this.snap;
     if (s.status !== "running") return;
     const now = this.now();
-    const remaining = s.left === 0 ? 0 : s.etaAt !== null ? s.etaAt - now : null;
+    // Recomputed every second from the plan, the same way the server does: a step running long
+    // moves the finish time later, so the time left never goes negative.
+    const remaining = s.left === 0 ? 0 : s.plan ? planRemaining(s.plan, now) : null;
+    const overrun = !!s.plan?.running.some((r) => now - r.start > r.expect);
+    const etaAt = remaining !== null ? now + remaining : null;
     const set = (sel: string, text: string) => {
       const n = this.el.querySelector(sel);
       if (n && n.textContent !== text) n.textContent = text;
@@ -87,16 +92,17 @@ export class TaskView {
     }
     if (big) {
       if (s.left === 0) big.textContent = "Wrapping up";
-      else if (remaining === null) big.textContent = "Estimating…";
-      else if (remaining < 0) big.textContent = `+${formatDuration(-remaining)}`;
-      else big.textContent = formatDuration(remaining);
-      big.classList.toggle("over", remaining !== null && remaining < 0);
+      else if (remaining === null) big.textContent = "Measuring…";
+      else big.textContent = `~${formatDuration(remaining)}`;
+      big.classList.toggle("over", false);
       big.classList.toggle("soft", s.left === 0 || remaining === null);
     }
     let label = "left";
+    const cur = s.currentLeftMs !== null && s.currentLeftMs !== undefined && s.plan === null ? s.currentLeftMs - (now - s.now) : null;
     if (s.left === 0) label = "all steps done";
-    else if (remaining === null) label = "after the first step";
-    else if (remaining < 0) label = s.parallel ? `over the estimate · ${s.parallel} steps running at once` : "over the estimate";
+    else if (remaining === null) label = cur !== null && cur > 0 ? `this step ~${formatDuration(cur)} left; the rest once its pace is known` : "no estimate until there's enough to measure";
+    else if (overrun) label = s.parallel ? `left · taking longer than expected · ${s.parallel} running at once` : "left · taking longer than expected";
+    else if (s.basis === "live") label = s.parallel ? `left · measured live · ${s.parallel} running at once` : "left · measured live";
     else if (s.parallel) label = `left · ${s.parallel} steps running at once`;
     else if (s.basis === "guess") label = "left · initial guess";
     else if (s.basis === "history") label = "left · from past runs";
@@ -104,14 +110,41 @@ export class TaskView {
       label = `left · ${rangeText(s.rangeLowAt - now, s.rangeHighAt - now)}`;
     set(".remaining-label", label);
     set(".elapsed", formatDuration(now - s.startedAt));
-    set(".eta-label", remaining !== null && remaining < 0 && s.left > 0 ? "Was due" : "Finish at");
-    set(".eta", s.left > 0 && s.etaAt !== null ? clock(s.etaAt - this.skew) : "—");
+    set(".eta-label", "Finish at");
+    set(".eta", s.left > 0 && etaAt !== null ? `~${clock(etaAt - this.skew)}` : "—");
+    // Commands measured live: their own progress, or their time against their usual time.
+    this.el.querySelectorAll<HTMLElement>(".cmd[data-started]").forEach((row) => {
+      const started = Number(row.dataset.started);
+      const expect = row.dataset.expect ? Number(row.dataset.expect) : null;
+      const frac = row.dataset.fraction ? Number(row.dataset.fraction) : null;
+      const ran = now - started;
+      const parts = [frac !== null ? `${Math.round(frac * 100)}%` : null, `${formatDuration(ran)}`];
+      if (expect !== null) parts.push(ran > expect ? `usually ${formatDuration(expect)}` : `~${formatDuration(stepLeft(ran, expect))} left`);
+      const text = parts.filter(Boolean).join(" · ");
+      const d = row.querySelector(".cmd-time");
+      if (d && d.textContent !== text) d.textContent = text;
+      const fill = row.querySelector<HTMLElement>(".cmd-fill");
+      const shown = frac ?? (expect ? Math.min(0.97, ran / (ran + stepLeft(ran, expect))) : null);
+      if (fill && shown !== null) fill.style.width = `${Math.round(shown * 100)}%`;
+    });
     // Every running step gets its own timer (several run at once with subagents).
     this.el.querySelectorAll<HTMLElement>(".step.current[data-started]").forEach((li) => {
       const d = li.querySelector(".dur");
       const text = `${formatDuration(now - Number(li.dataset.started))} so far`;
       if (d && d.textContent !== text) d.textContent = text;
     });
+  }
+
+  private commandsHtml(): string {
+    const cmds = this.snap.commands ?? [];
+    if (!cmds.length) return "";
+    const rows = cmds
+      .map((c) => {
+        const attrs = [`data-started="${c.startedAt}"`, c.expectMs !== null ? `data-expect="${c.expectMs}"` : "", c.fraction !== null ? `data-fraction="${c.fraction}"` : ""].join(" ");
+        return `<li class="cmd" ${attrs}><span class="cmd-name" title="${esc(c.label)}">${esc(c.label)}</span><span class="cmd-time"></span><span class="cmd-bar"><span class="cmd-fill"></span></span></li>`;
+      })
+      .join("");
+    return `<ul class="cmds" aria-label="Running now">${rows}</ul>`;
   }
 
   private render() {
@@ -176,7 +209,7 @@ export class TaskView {
             <div><dt class="eta-label">Finish at</dt><dd class="eta"></dd></div>
           </dl>
         </div>
-        ${bar}${steps}
+        ${bar}${this.commandsHtml()}${steps}
         <p class="sr-only" aria-live="polite"></p>`;
     } else if (this.opts.collapsible) {
       this.el.innerHTML = `
@@ -261,6 +294,13 @@ header { display: flex; align-items: flex-start; justify-content: space-between;
 .remaining.over { color: var(--warn); }
 .remaining.soft { font-size: 24px; color: var(--muted); font-weight: 600; letter-spacing: 0; }
 .remaining-label { color: var(--muted); font-size: 13px; margin-top: 2px; }
+.cmds { list-style: none; margin: 10px 0 2px; padding: 0; display: grid; gap: 6px; }
+.cmd { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 10px; font-size: 12.5px; }
+.cmd-name { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cmd-name::before { content: "▸ "; color: var(--accent, currentColor); }
+.cmd-time { color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.cmd-bar { grid-column: 1 / -1; height: 3px; border-radius: 2px; background: color-mix(in srgb, currentColor 12%, transparent); overflow: hidden; }
+.cmd-fill { display: block; height: 100%; width: 0; background: var(--accent, currentColor); transition: width .6s ease; }
 .stats { display: flex; gap: 22px; margin: 0; }
 .stats dt { color: var(--muted); font-size: 12px; }
 .stats dd { margin: 0; font-weight: 600; font-variant-numeric: tabular-nums; }

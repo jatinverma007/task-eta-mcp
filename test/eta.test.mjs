@@ -20,23 +20,50 @@ test("equal steps: average time × steps left (unchanged from 1.0)", () => {
 
 test("a large step is expected to take 4× a small one", () => {
   const t = task([
-    { title: "read", size: "small", status: "done", completedAt: S + 10_000 },
+    { title: "read", size: "small", status: "done", completedAt: S + 50_000 },
     { title: "build & test", size: "large", status: "pending" },
   ]);
-  const snap = snapshot(t, S + 10_000);
-  assert.equal(snap.remainingMs, 40_000);
+  const snap = snapshot(t, S + 50_000);
+  assert.equal(snap.remainingMs, 200_000);
   assert.equal(snap.workDone, 0.2);
+});
+
+test("a few quick steps don't predict a heavier step: no number until there's evidence", () => {
+  // The CocoaPods case: two quick small steps, then a release build.
+  const t = task([
+    { title: "Measure repo", size: "small", status: "done", completedAt: S + 5_000 },
+    { title: "Export commits", size: "small", status: "done", completedAt: S + 6_000 },
+    { title: "Release build", size: "large", status: "pending" },
+  ]);
+  const snap = snapshot(t, S + 6_000);
+  assert.equal(snap.remainingMs, null);
+  assert.equal(snap.basis, "none");
+});
+
+test("a step running past its expected time never shows a negative time left", () => {
+  const t = task([
+    { title: "a", status: "done", completedAt: S + 60_000 },
+    { title: "b", status: "pending" },
+  ]);
+  // b is expected to take 60s; it has been running 120s.
+  const snap = snapshot(t, S + 180_000);
+  assert.ok(snap.remainingMs > 0);
+  assert.equal(snap.remainingMs, 30_000); // 25% of the 120s already spent
+  assert.equal(snap.overrun, true);
+  // The estimate moves later as it keeps running, without jumping.
+  const later = snapshot(t, S + 200_000);
+  assert.equal(later.remainingMs, 35_000);
 });
 
 test("old behaviour would have said 10s; sizes fix the underestimate", () => {
   const t = task([
-    { title: "a", size: "small", status: "done", completedAt: S + 5_000 },
-    { title: "b", size: "small", status: "done", completedAt: S + 10_000 },
+    { title: "a", size: "small", status: "done", completedAt: S + 25_000 },
+    { title: "b", size: "small", status: "done", completedAt: S + 50_000 },
     { title: "c", size: "large", status: "pending" },
     { title: "d", size: "small", status: "pending" },
   ]);
-  // 5s per small unit; large (4) + small (1) = 25s.
-  assert.equal(snapshot(t, S + 10_000).remainingMs, 25_000);
+  // 25s per small unit; large (4) + small (1) = 125s.
+  assert.equal(snapshot(t, S + 50_000).remainingMs, 125_000);
 });
 
 test("skipped steps don't count as remaining work", () => {

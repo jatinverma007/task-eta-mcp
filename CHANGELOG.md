@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.5.0
+The estimate no longer counts down past zero into "+37s over". A redesign of how time left is worked out:
+- **No number without evidence.** A few seconds of quick steps no longer predict a heavier step after them (two 2-second checks said a release build would take 12 seconds). Until there are about 45 seconds of real work, past runs, or a command being measured, the card says *Measuring…*, and `get_progress` says "measuring, no estimate yet".
+- **Slow steps push the finish time out.** Past its expected length, a step's time left stays positive and grows with how long it has run (25% of the time so far), meeting the countdown smoothly. The card says *taking longer than expected* instead of "over the estimate", and "Finish at" moves later. The dashboard and the in-chat card recompute it every second the same way the server does.
+- **Commands measured live.** `task-eta-mcp run -- <command>` runs a build or test with its output and exit code unchanged, reads its progress from its output (`[412/800]`, `51%`, trusted only once it moves forward), and shows it on the task's card with its own bar. Finished runs teach how long that command usually takes.
+- **Claude Code hooks time every shell command**, so the next run of the same build or test in that project has a known length, even when the step around it has a new name. `hooks-install --live` (opt-in) also runs builds and tests through `run` automatically. task-eta never approves commands: Claude Code checks the changed command against your permission rules as usual.
+- **Similar step names share history** ("Release build: with CocoaPods" and "Release build: after CocoaPods removal").
+- **Calibrated ranges.** With 8 or more finished tasks, the "likely" range comes from how far off past estimates really were at that point of a task.
+- A task with a command running is never shown as **No updates**.
+- CI actions updated to v5 (Node 24 runners).
+
 ## 1.4.4
 - Releases publish themselves: publishing a GitHub release runs the tests, publishes to npm through npm trusted publishing (no token, with a provenance badge), waits until npm serves the version, then updates the MCP Registry listing. The MCP publisher tool is pinned and its checksum verified.
 - CI runs with read-only permissions. Added `glama.json` (Glama maintainers) and the Glama score badge in the README.

@@ -4,10 +4,11 @@
 // Claude Code runs `task-eta-mcp hook` on each event and pipes the event as JSON to stdin.
 // Each run is a short-lived process; everything lives in the shared task folder.
 import { createHash } from "node:crypto";
-import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { homedir } from "node:os";
 import { stepKey, TaskStore, type PlannedStep, type Task } from "./store.js";
+import { CommandHistory, isWrapped, lineFingerprint, readLive, removeLive, shellQuote, slowSegment, fingerprint, wrapCommand, writeLive } from "./live.js";
 
 export const HOOK_SOURCE = "Claude Code (hooks)";
 
@@ -18,8 +19,26 @@ export interface HookInput {
   task_id?: string;
   task_subject?: string;
   tool_name?: string;
-  tool_input?: { todos?: { content?: string; status?: string }[]; taskId?: string; task_id?: string; status?: string };
+  tool_input?: {
+    todos?: { content?: string; status?: string }[];
+    taskId?: string;
+    task_id?: string;
+    status?: string;
+    command?: string;
+    description?: string;
+    timeout?: number;
+    run_in_background?: boolean;
+  };
+  tool_use_id?: string;
+  /** PostToolUse: how long the tool ran. */
+  duration_ms?: number;
+  tool_response?: { interrupted?: boolean; stderr?: string; stdout?: string; exitCode?: number; is_error?: boolean } | string;
   reason?: string;
+}
+
+/** What a hook asks Claude Code to do (printed as JSON on stdout). */
+export interface HookOutput {
+  hookSpecificOutput: { hookEventName: "PreToolUse"; updatedInput: Record<string, unknown> };
 }
 
 /** The session id is hashed so raw Claude Code ids never land in the task folder. */
@@ -37,16 +56,23 @@ export const ENABLE_TASKS_ENV = "CLAUDE_CODE_ENABLE_TODO_TOOLS";
 export const SESSION_CONTEXT =
   "Progress tracking (task-eta) is on. For work with 3 or more steps, first create one task per step with TaskCreate, then mark each completed with TaskUpdate as soon as it's done. Keep the list current if the plan changes.";
 
-/** Settings to add to ~/.claude/settings.json (or a project's .claude/settings.json). */
-export function hooksConfig(command = HOOK_COMMAND) {
+/**
+ * Settings to add to ~/.claude/settings.json (or a project's .claude/settings.json).
+ * With `live`, slow commands (builds, tests, installs) are run through `task-eta-mcp run`,
+ * which reads their progress from their output. That changes the command Claude Code
+ * checks permissions against, so it's opt-in.
+ */
+export function hooksConfig(command = HOOK_COMMAND, opts: { live?: boolean } = {}) {
   const run = [{ type: "command", command, timeout: 10 }];
+  const pre = [{ type: "command", command: opts.live ? `${command} --live` : command, timeout: 10 }];
   return {
     env: { [ENABLE_TASKS_ENV]: "1" },
     hooks: {
       SessionStart: [{ hooks: run }],
       TaskCreated: [{ hooks: run }],
       TaskCompleted: [{ hooks: run }],
-      PostToolUse: [{ matcher: "TodoWrite|TaskUpdate", hooks: run }],
+      PreToolUse: [{ matcher: "Bash", hooks: pre }],
+      PostToolUse: [{ matcher: "TodoWrite|TaskUpdate|Bash", hooks: run }],
       Stop: [{ hooks: run }],
       SessionEnd: [{ hooks: run }],
     },
@@ -102,10 +128,10 @@ function writeSettings(file: string, settings: Settings) {
  * Adds (or updates) task-eta's hooks in a Claude Code settings file. Other settings and
  * hooks are kept, the old file is saved as .bak, and running it again changes nothing.
  */
-export function installHooks(file: string, command = HOOK_COMMAND): string[] {
+export function installHooks(file: string, command = HOOK_COMMAND, opts: { live?: boolean } = {}): string[] {
   const settings = readSettings(file);
   const replaced = stripOurs(settings);
-  const cfg = hooksConfig(command);
+  const cfg = hooksConfig(command, opts);
   settings.hooks ??= {};
   for (const [event, groups] of Object.entries(cfg.hooks)) settings.hooks[event] = [...(settings.hooks[event] ?? []), ...groups];
   const notes: string[] = [];
@@ -116,6 +142,11 @@ export function installHooks(file: string, command = HOOK_COMMAND): string[] {
   } else if (settings.env[ENABLE_TASKS_ENV] !== "1") {
     notes.push(`${ENABLE_TASKS_ENV} is set to "${settings.env[ENABLE_TASKS_ENV]}" here, so on newer models Claude has no task list to track. Set it to "1" to use the hooks.`);
   }
+  if (opts.live)
+    notes.push(
+      "Live progress is on: builds, tests and installs run through `task-eta-mcp run`, which passes their output through unchanged.",
+      "Claude Code checks permissions against the changed command, so you may be asked to approve some commands you had allowed before.",
+    );
   writeSettings(file, settings);
   return [`${replaced ? "Updated" : "Added"} task-eta hooks in ${file}`, ...notes];
 }
@@ -140,12 +171,14 @@ export function uninstallHooks(file: string): string[] {
  * debugging); never throws for bad input, because a failing hook must not get in the
  * way of Claude Code.
  */
-export function handleHook(input: HookInput, opts: { dir?: string } = {}): string {
+export function handleHook(input: HookInput, opts: { dir?: string; live?: boolean; runner?: string; emit?: (out: HookOutput) => void } = {}): string {
   const event = input.hook_event_name;
   if (!input.session_id || !event) return "ignored: no session or event";
   const dir = opts.dir ?? TaskStore.defaultDir();
   const cwd = input.cwd;
   const project = cwd && cwd !== "/" && cwd !== homedir() ? cwd : undefined;
+  // Shell commands: no task list involved, so no store or lock needed.
+  if (input.tool_name === "Bash" && (event === "PreToolUse" || event === "PostToolUse")) return handleBash(input, event, dir, project, opts);
   const store = new TaskStore({ dir, project, noOwner: true });
   const session = sessionKey(input.session_id);
   const title = cwd ? `Claude Code in ${basename(cwd) || cwd}` : "Claude Code session";
@@ -224,6 +257,7 @@ export function handleHook(input: HookInput, opts: { dir?: string } = {}): strin
         return `synced ${t.id}: ${missing.length} added, ${n} completed`;
       }
       case "Stop": {
+        clearSessionCommands(dir, session);
         // Claude finished its turn. Close the task only if every step is resolved;
         // otherwise it may be waiting for you, and the dashboard shows that as it goes quiet.
         const t = current();
@@ -232,6 +266,7 @@ export function handleHook(input: HookInput, opts: { dir?: string } = {}): strin
         return `finished ${t.id}`;
       }
       case "SessionEnd": {
+        clearSessionCommands(dir, session);
         const t = current();
         if (!t) return "nothing running";
         const outcome = t.steps.some((s) => s.status === "pending") ? "cancelled" : "done";
@@ -242,6 +277,66 @@ export function handleHook(input: HookInput, opts: { dir?: string } = {}): strin
         return `ignored: ${event}`;
     }
   });
+}
+
+const liveKey = (toolUseId: string) => `hook-${createHash("sha256").update(toolUseId).digest("base64url").slice(0, 16)}`;
+
+/** Drops the session's command entries (a turn ended, so none of its foreground commands are running). */
+function clearSessionCommands(dir: string, session: string) {
+  for (const e of readLive(dir)) if (e.session === session && e.key.startsWith("hook-")) removeLive(dir, e.key);
+}
+
+/** The command that runs this very program, for wrapping slow commands. */
+export function selfRunner(): string {
+  let script = process.argv[1] ?? "task-eta-mcp";
+  try {
+    script = realpathSync(script);
+  } catch {
+    // Keep it as given.
+  }
+  return `${shellQuote(process.execPath)} ${shellQuote(script)}`;
+}
+
+/**
+ * Shell commands Claude runs. Before: note what's running (and, in live mode, run a slow
+ * command through `task-eta-mcp run` to read its progress). After: learn how long it took.
+ */
+function handleBash(input: HookInput, event: "PreToolUse" | "PostToolUse", dir: string, project: string | undefined, opts: { live?: boolean; runner?: string; emit?: (out: HookOutput) => void }): string {
+  const command = input.tool_input?.command;
+  if (!command?.trim()) return "ignored: no command";
+  const session = sessionKey(input.session_id!);
+  const key = input.tool_use_id ? liveKey(input.tool_use_id) : undefined;
+
+  if (event === "PreToolUse") {
+    if (input.tool_input?.run_in_background) return "ignored: background command";
+    if (opts.live && !isWrapped(command)) {
+      const wrapped = wrapCommand(command, `${opts.runner ?? selfRunner()} run --session ${session}`);
+      if (wrapped) {
+        // The wrapper reports this command itself, with its progress. No permission decision is
+        // returned: Claude Code checks the changed command as usual.
+        opts.emit?.({ hookSpecificOutput: { hookEventName: "PreToolUse", updatedInput: { ...input.tool_input, command: wrapped } } });
+        return "wrapped";
+      }
+    }
+    if (isWrapped(command) || !key) return "ignored: reported by the wrapper";
+    const seg = slowSegment(command);
+    const fp = seg ? fingerprint(seg.words) : lineFingerprint(command);
+    if (!fp) return "ignored: no command";
+    const now = Date.now();
+    writeLive(dir, { key, fp, label: fp, startedAt: now, updatedAt: now, cwd: input.cwd, project, session });
+    return `running ${fp}`;
+  }
+
+  // PostToolUse
+  const entry = key ? removeLive(dir, key) : null;
+  if (isWrapped(command)) return "learned by the wrapper";
+  const res = input.tool_response;
+  const failed = typeof res === "object" && res !== null && (res.interrupted || res.is_error || (typeof res.exitCode === "number" && res.exitCode !== 0));
+  const ms = input.duration_ms ?? (entry ? Date.now() - entry.startedAt : undefined);
+  const fp = entry?.fp ?? lineFingerprint(command);
+  if (failed || !fp || ms === undefined) return "not learned";
+  new CommandHistory(join(dir, ".commands.json")).record({ fp, project, ms, at: Date.now() });
+  return `learned ${fp}: ${ms}ms`;
 }
 
 /** A simple cross-process lock (a file created exclusively), held for a few milliseconds. */

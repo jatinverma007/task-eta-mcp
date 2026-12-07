@@ -8,6 +8,7 @@ import { hostHeaderValidation, localhostHostValidation, toNodeHandler } from "@m
 import { createServer, NAME, VERSION } from "./server.js";
 import { accuracyReport, TaskStore } from "./store.js";
 import { handleHook, hooksConfig, installHooks, SESSION_CONTEXT, uninstallHooks } from "./hooks.js";
+import { runWrapped } from "./live.js";
 import { join } from "node:path";
 import { compareVersions, handleDashboard, VERSION_HEADER } from "./web.js";
 import { request as httpRequest } from "node:http";
@@ -20,8 +21,12 @@ Usage:
                                Also serves a live dashboard at http://127.0.0.1:4545
   task-eta-mcp --http          Remote mode (Streamable HTTP at /mcp), for ChatGPT and claude.ai
   task-eta-mcp stats           How accurate past estimates were
-  task-eta-mcp hooks-install   Track Claude Code's own task list (adds hooks to ~/.claude/settings.json;
-                               --project: ./.claude/settings.json instead)
+  task-eta-mcp run -- <cmd>    Run a command (a build, tests) and show its progress live on the task
+                               it belongs to; output and exit code are passed through unchanged
+                               (--task <id> to name the task)
+  task-eta-mcp hooks-install   Track Claude Code's own task list and how long its commands take
+                               (adds hooks to ~/.claude/settings.json; --project: ./.claude/settings.json;
+                               --live: also run builds and tests through \`run\` for live progress)
   task-eta-mcp hooks-uninstall Remove those hooks
   task-eta-mcp hooks-config    Print the hook settings instead of installing them
   task-eta-mcp hook            Run by Claude Code for each hook event (reads the event from stdin)
@@ -38,9 +43,31 @@ Environment:
   TASK_ETA_DIR       Where tasks are saved (default ~/.task-eta/tasks)
   TASK_ETA_DASHBOARD Set to 0 for the same as --no-dashboard
   TASK_ETA_DEBUG     Set to 1 to log what each hook event changed (hook command)
+  TASK_ETA_TASK      Task id for \`run\` (same as --task)
 `;
 
+// `run -- <command>`: everything after -- belongs to the command, so it's handled before option parsing.
+if (process.argv[2] === "run") {
+  const args = process.argv.slice(3);
+  const dash = args.indexOf("--");
+  const own = dash >= 0 ? args.slice(0, dash) : [];
+  const cmd = dash >= 0 ? args.slice(dash + 1) : args;
+  const opt = (name: string) => {
+    const i = own.indexOf(name);
+    return i >= 0 ? own[i + 1] : undefined;
+  };
+  runWrapped(cmd, { dir: TaskStore.defaultDir(), taskId: opt("--task"), session: opt("--session") }).then(
+    (code) => process.exit(code),
+    (e) => {
+      process.stderr.write(`task-eta-mcp run: ${(e as Error).message}\n`);
+      process.exit(1);
+    },
+  );
+}
+
 const { values, positionals } = parseArgs({
+  // `run` parsed its own arguments above.
+  args: process.argv[2] === "run" ? ["run"] : process.argv.slice(2),
   allowPositionals: true,
   options: {
     http: { type: "boolean", default: false },
@@ -49,6 +76,7 @@ const { values, positionals } = parseArgs({
     "no-dashboard": { type: "boolean", default: false },
     "public-url": { type: "string" },
     project: { type: "boolean", default: false },
+    live: { type: "boolean", default: false },
     help: { type: "boolean", short: "h", default: false },
   },
   strict: true,
@@ -91,7 +119,9 @@ if (values.help) {
   process.exit(0);
 }
 
-if (positionals[0] === "hook") {
+if (positionals[0] === "run") {
+  // Handled above; keeps running until the command exits.
+} else if (positionals[0] === "hook") {
   // Must never block or slow Claude Code: always exit 0, print nothing on stdout.
   let raw = "";
   process.stdin.setEncoding("utf8");
@@ -99,7 +129,7 @@ if (positionals[0] === "hook") {
   process.stdin.on("end", () => {
     try {
       const input = JSON.parse(raw || "{}");
-      const result = handleHook(input);
+      const result = handleHook(input, { live: values.live, emit: (out) => process.stdout.write(JSON.stringify(out) + "\n") });
       // SessionStart is the one event whose plain stdout Claude Code adds to Claude's context.
       if (input.hook_event_name === "SessionStart") process.stdout.write(SESSION_CONTEXT + "\n");
       if (process.env.TASK_ETA_DEBUG) log(result);
@@ -111,7 +141,7 @@ if (positionals[0] === "hook") {
 } else if (positionals[0] === "hooks-install" || positionals[0] === "hooks-uninstall") {
   const file = values.project ? join(process.cwd(), ".claude", "settings.json") : join(homedir(), ".claude", "settings.json");
   try {
-    const lines = positionals[0] === "hooks-install" ? installHooks(file) : uninstallHooks(file);
+    const lines = positionals[0] === "hooks-install" ? installHooks(file, undefined, { live: values.live }) : uninstallHooks(file);
     process.stdout.write(lines.join("\n") + "\n");
     if (positionals[0] === "hooks-install")
       process.stdout.write(
@@ -124,7 +154,7 @@ if (positionals[0] === "hook") {
     process.exit(1);
   }
 } else if (positionals[0] === "hooks-config") {
-  process.stdout.write(JSON.stringify(hooksConfig(), null, 2) + "\n");
+  process.stdout.write(JSON.stringify(hooksConfig(undefined, { live: values.live }), null, 2) + "\n");
 } else if (positionals[0] === "stats") {
   const store = new TaskStore({ dir: TaskStore.defaultDir() });
   process.stdout.write(accuracyReport(store.accuracy!.load()));

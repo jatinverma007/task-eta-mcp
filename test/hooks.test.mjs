@@ -64,7 +64,7 @@ test("TodoWrite lists (older Claude Code) are mirrored", () => {
   assert.match(h(ev("s", "PostToolUse", todos("completed", "completed", "in_progress"))), /0 added, 2 completed/);
   const [t] = tasksIn(dir);
   assert.deepEqual(t.steps.map((s) => s.status), ["done", "done", "pending"]);
-  assert.equal(h(ev("s", "PostToolUse", { tool_name: "Bash", tool_input: {} })), "ignored: other tool");
+  assert.equal(h(ev("s", "PostToolUse", { tool_name: "Read", tool_input: {} })), "ignored: other tool");
 });
 
 test("tasks created in parallel land in one task", async () => {
@@ -98,8 +98,9 @@ test("tasks created in parallel land in one task", async () => {
 
 test("hooks-config lists every event the adapter handles, and turns the task list on", () => {
   const cfg = hooksConfig();
-  assert.deepEqual(Object.keys(cfg.hooks).sort(), ["PostToolUse", "SessionEnd", "SessionStart", "Stop", "TaskCompleted", "TaskCreated"]);
-  assert.equal(cfg.hooks.PostToolUse[0].matcher, "TodoWrite|TaskUpdate");
+  assert.deepEqual(Object.keys(cfg.hooks).sort(), ["PostToolUse", "PreToolUse", "SessionEnd", "SessionStart", "Stop", "TaskCompleted", "TaskCreated"]);
+  assert.equal(cfg.hooks.PostToolUse[0].matcher, "TodoWrite|TaskUpdate|Bash");
+  assert.equal(cfg.hooks.PreToolUse[0].matcher, "Bash");
   assert.equal(cfg.env[ENABLE_TASKS_ENV], "1");
 });
 
@@ -156,7 +157,7 @@ test("hooks-install merges into existing settings, upgrades old entries, and uni
   assert.equal(s.model, "opus");
   assert.equal(s.env.FOO, "bar");
   assert.equal(s.env[ENABLE_TASKS_ENV], "1");
-  assert.deepEqual(s.hooks.PostToolUse.map((g) => g.matcher), ["Edit|Write", "TodoWrite|TaskUpdate"], "old matcher replaced, user hook kept");
+  assert.deepEqual(s.hooks.PostToolUse.map((g) => g.matcher), ["Edit|Write", "TodoWrite|TaskUpdate|Bash"], "old matcher replaced, user hook kept");
   assert.equal(s.hooks.Stop.length, 1);
   assert.ok(existsSync(file + ".bak"));
 
@@ -166,7 +167,7 @@ test("hooks-install merges into existing settings, upgrades old entries, and uni
   assert.equal(JSON.parse(readFileSync(file, "utf8")).env[ENABLE_TASKS_ENV], "0");
 
   writeFileSync(file, once);
-  assert.match(uninstallHooks(file)[0], /^Removed 6 task-eta hooks/);
+  assert.match(uninstallHooks(file)[0], /^Removed 7 task-eta hooks/);
   const after = JSON.parse(readFileSync(file, "utf8"));
   assert.deepEqual(after.hooks, { PostToolUse: [{ matcher: "Edit|Write", hooks: [{ type: "command", command: "npx prettier --write" }] }] });
   assert.deepEqual(after.env, { FOO: "bar" });

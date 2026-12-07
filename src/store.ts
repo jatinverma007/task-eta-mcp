@@ -1,9 +1,10 @@
 import { randomBytes } from "node:crypto";
 import { mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync, renameSync } from "node:fs";
-import { join } from "node:path";
+import { join, sep } from "node:path";
+import { CommandHistory, readLive, type LiveEntry } from "./live.js";
 import { homedir } from "node:os";
 
-import { SIZE_WEIGHT, statusLine, stepKey, type HistoryStats, type Prediction, type StepSize, type Snapshot, type Step, type StepStatus, type Task, type TaskStatus } from "./format.js";
+import { planRemaining, similarKey, SIZE_WEIGHT, statusLine, stepKey, stepLeft, type HistoryStats, type LiveCommand, type LivePlan, type Prediction, type StepSize, type Snapshot, type Step, type StepStatus, type Task, type TaskStatus } from "./format.js";
 export * from "./format.js";
 
 /** A planned step: a plain title, or a title with a size. */
@@ -19,7 +20,17 @@ function toStep(p: PlannedStep): Step {
 
 export const LIMITS = { maxTasks: 1000, maxSteps: 100, maxText: 200, ttlMs: 24 * 60 * 60 * 1000 };
 
+/** How far off past estimates were at each point of a task: 20th and 80th percentile of the error. */
+export type Calibration = ({ lo: number; hi: number; n: number } | undefined)[];
+
+/** Accuracy-report buckets by share of work done: at the start, under 1/3, 1/3–2/3, over 2/3. */
+export const bucketOf = (w: number) => (w === 0 ? 0 : w < 1 / 3 ? 1 : w < 2 / 3 ? 2 : 3);
+
 export const TIMING = {
+  /** Measured speed alone needs this much real work behind it before predicting heavier steps. */
+  minEvidenceMs: 45_000,
+  /** Finished tasks needed at a point of a task before the accuracy log sizes the range. */
+  calibrationMin: 8,
   /** Steps finished within this long of each other were ticked off together, not timed one by one. */
   burstMs: 3000,
   /** Steps running in parallel (subagents) often report nothing for a long time. */
@@ -77,7 +88,7 @@ export function snapshot(
   task: Task,
   now = Date.now(),
   alive: (pid: number) => boolean = processAlive,
-  extra: { replaced?: boolean; history?: HistoryStats } = {},
+  extra: { replaced?: boolean; history?: HistoryStats; commands?: LiveCommand[]; calibration?: Calibration } = {},
 ): Snapshot {
   const total = task.steps.length;
   const finishedSteps = task.steps.filter((s) => s.status !== "pending");
@@ -94,9 +105,20 @@ export function snapshot(
   const leftUnits = task.steps.filter((s) => s.status === "pending").reduce((a, s) => a + w(s), 0);
 
   const guessPerUnit = task.guessMinutes && totalUnits > 0 ? (task.guessMinutes * 60000) / totalUnits : null;
-  const measuredPerUnit = doneUnits > 0 ? (lastAt - task.startedAt) / doneUnits : null;
+  const doneMs = lastAt - task.startedAt;
+  const measuredPerUnit = doneUnits > 0 ? doneMs / doneUnits : null;
   // The agent's guess counts as one typical step's worth of evidence and fades as real steps finish.
   const priorUnits = total > 0 ? totalUnits / Math.max(1, task.steps.filter((s) => s.status !== "skipped" && s.status !== "unreached").length) : 2;
+
+  // A few seconds of quick steps say nothing about a build coming later. Measured speed is only
+  // trusted on its own after enough real time, or when nothing heavier than what's done is left.
+  const maxDoneW = Math.max(0, ...task.steps.filter((s) => s.status === "done").map(w));
+  // A step whose command is being measured live doesn't need the measured speed.
+  const measuredLive = (extra.commands ?? []).some((c) => c.expectMs !== null);
+  const firstPending = task.steps.find((s) => s.status === "pending");
+  const coveredLive = (s: Step) => measuredLive && (s.startedAt !== undefined || s === firstPending);
+  const heavierAhead = task.steps.some((s) => s.status === "pending" && !coveredLive(s) && w(s) > maxDoneW);
+  const enoughEvidence = doneUnits > 0 && (doneMs >= TIMING.minEvidenceMs || !heavierAhead);
 
   // Past runs in this project are a better starting point than a guess; both fade as real steps finish.
   const histPerUnit = extra.history?.perUnitMs ?? null;
@@ -107,7 +129,7 @@ export function snapshot(
   if (measuredPerUnit !== null && priorPerUnit !== null) {
     perUnit = (priorPerUnit * priorWeight + measuredPerUnit * doneUnits) / (priorWeight + doneUnits);
     basis = "measured";
-  } else if (measuredPerUnit !== null) {
+  } else if (measuredPerUnit !== null && enoughEvidence) {
     perUnit = measuredPerUnit;
     basis = "measured";
   } else if (histPerUnit !== null) {
@@ -118,34 +140,25 @@ export function snapshot(
     basis = "guess";
   }
 
-  // A step done before in this project ("Build and run tests") uses its usual time.
-  const known = (st: Step) => extra.history?.stepMs?.[stepKey(st.title)];
+  // A step done before in this project ("Build and run tests") uses its usual time, also under a
+  // slightly different title.
+  const stepMs = extra.history?.stepMs ?? {};
+  const known = (st: Step): number | undefined => {
+    const k = stepKey(st.title);
+    if (stepMs[k] !== undefined) return stepMs[k];
+    const near = similarKey(k, Object.keys(stepMs));
+    return near ? stepMs[near] : undefined;
+  };
   const expectOf = (st: Step): number | null => known(st) ?? (perUnit !== null ? perUnit * w(st) : null);
-  // Steps already started (start_steps or a hook) run alongside each other: the group ends
-  // when its slowest step does. Steps not started yet come after, one by one.
-  const runningSteps = task.steps.filter((s) => s.status === "pending" && s.startedAt !== undefined);
-  let runningEnd: number | null = null;
-  let expectedLeft: number | null = 0;
-  let usedHistory = false;
-  for (const st of task.steps) {
-    if (st.status !== "pending") continue;
-    const e = expectOf(st);
-    if (known(st) !== undefined) usedHistory = true;
-    if (e === null) {
-      expectedLeft = null;
-      break;
-    }
-    if (st.startedAt !== undefined) runningEnd = Math.max(runningEnd ?? 0, st.startedAt + e);
-    else expectedLeft += e;
-  }
-  if (basis === "none" && usedHistory && expectedLeft !== null) basis = "history";
   const avgStepMs = perUnit !== null ? perUnit * SIZE_WEIGHT.medium : null;
 
   const left = total - resolved;
 
   // What to show can differ from what's stored: tasks nobody finished shouldn't look live forever.
   // Nothing here is written back, so the AI can still continue the task by its id.
-  const lastActivity = Math.max(task.updatedAt, lastAt);
+  const commands = task.status === "running" ? extra.commands ?? [] : [];
+  const lastCommand = Math.max(0, ...commands.map((c) => c.startedAt));
+  const lastActivity = Math.max(task.updatedAt, lastAt, lastCommand);
   const idleMs = Math.max(0, now - lastActivity);
   let status = task.status;
   let finishedAt = task.finishedAt;
@@ -153,7 +166,7 @@ export function snapshot(
   if (status === "running") {
     if (left === 0 && idleMs > TIMING.autoFinishMs) {
       [status, finishedAt, autoStatus] = ["done", lastActivity, "auto-finished"];
-    } else if (idleMs > TIMING.idleCloseMs) {
+    } else if (idleMs > TIMING.idleCloseMs && !commands.length) {
       [status, finishedAt, autoStatus] = ["interrupted", lastActivity, "idle"];
     } else if (task.ownerPid && task.ownerPid !== process.pid && !alive(task.ownerPid)) {
       [status, finishedAt, autoStatus] = ["interrupted", lastActivity, "app-closed"];
@@ -161,6 +174,39 @@ export function snapshot(
       [status, finishedAt, autoStatus] = ["interrupted", lastActivity, "replaced"];
     }
   }
+
+  // Steps running now: the ones started explicitly (several at once with subagents), or else
+  // the first unfinished step, running since the last one finished.
+  const runningSteps = task.steps.filter((s) => s.status === "pending" && s.startedAt !== undefined);
+  const currentIdx = status === "running" && !runningSteps.length ? task.steps.findIndex((s) => s.status === "pending") : -1;
+  const active = status === "running" ? (runningSteps.length ? runningSteps : currentIdx >= 0 ? [task.steps[currentIdx]] : []) : [];
+  const startOf = (st: Step) => st.startedAt ?? lastAt;
+  // A command measured live (its progress, or its usual time) says when the step running it ends.
+  const cmdEnds = commands.filter((c) => c.expectMs !== null).map((c) => c.startedAt + c.expectMs!);
+  const cmdEnd = cmdEnds.length ? Math.max(...cmdEnds) : null;
+  const running = active.map((st) => {
+    const viaCommand = cmdEnd !== null && commands.some((c) => c.startedAt >= startOf(st) - 1000) ? cmdEnd - startOf(st) : null;
+    return { start: startOf(st), expect: viaCommand ?? expectOf(st), live: viaCommand !== null };
+  });
+  let after: number | null = 0;
+  let usedHistory = false;
+  for (const st of task.steps) {
+    if (st.status !== "pending" || active.includes(st)) continue;
+    const e = expectOf(st);
+    if (known(st) !== undefined) usedHistory = true;
+    if (e === null) {
+      after = null;
+      break;
+    }
+    after += e;
+  }
+  for (const st of active) if (known(st) !== undefined) usedHistory = true;
+  const runningKnown = running.every((r) => r.expect !== null);
+  const plan: LivePlan | null = status === "running" && left > 0 && runningKnown && after !== null ? { after: Math.round(after), running: running.map((r) => ({ start: r.start, expect: Math.round(r.expect!) })) } : null;
+  const currentLeftMs = status === "running" && running.length && runningKnown ? Math.round(Math.max(...running.map((r) => stepLeft(now - r.start, r.expect!)))) : null;
+  const overrun = running.some((r) => r.expect !== null && now - r.start > r.expect);
+  if (running.some((r) => r.live)) basis = "live";
+  else if (basis === "none" && usedHistory && plan) basis = "history";
 
   let etaAt: number | null = null;
   let remainingMs: number | null = null;
@@ -170,14 +216,12 @@ export function snapshot(
   } else if (left === 0) {
     etaAt = lastAt;
     remainingMs = 0;
-  } else if (expectedLeft !== null) {
-    etaAt = Math.round(Math.max(lastAt, runningEnd ?? 0) + expectedLeft);
-    remainingMs = etaAt - now;
+  } else if (plan) {
+    remainingMs = planRemaining(plan, now);
+    etaAt = now + remainingMs;
   }
 
   const elapsedMs = (finishedAt ?? now) - task.startedAt;
-  // Without explicit starts, the current step is the first one not finished.
-  const currentIdx = status === "running" && !runningSteps.length ? task.steps.findIndex((s) => s.status === "pending") : -1;
   const current = currentIdx >= 0 ? task.steps[currentIdx].title : status === "running" ? runningSteps[0]?.title : undefined;
 
   // A step's duration runs from the previous finish (or the task start) to its own finish.
@@ -190,25 +234,42 @@ export function snapshot(
     prev = st.completedAt ?? prev;
   }
 
-  // When step times vary a lot, also give a likely window instead of one confident number.
+  // A likely window around the estimate. Best: from how far off past estimates were at this point
+  // of a task (the accuracy log). Otherwise, from how much this task's step speeds vary.
   let rangeLowAt: number | undefined;
   let rangeHighAt: number | undefined;
-  const rates = task.steps
-    .filter((st) => st.status === "done" && durations.has(st))
-    .map((st) => durations.get(st)! / w(st))
-    .sort((a, b) => a - b);
-  if (status === "running" && etaAt !== null && leftUnits > 0 && rates.length >= 2) {
-    const few = rates.length < 4;
-    const low = lastAt + (few ? rates[0] : percentile(rates, 0.25)) * leftUnits;
-    const high = lastAt + (few ? rates[rates.length - 1] : percentile(rates, 0.75)) * leftUnits;
-    const lo = Math.min(low, etaAt);
-    const hi = Math.max(high, etaAt);
-    if (hi - lo >= 20_000 && hi - lastAt >= 1.5 * Math.max(1, lo - lastAt)) [rangeLowAt, rangeHighAt] = [Math.round(lo), Math.round(hi)];
+  const workDone = totalUnits > 0 ? doneUnits / totalUnits : 0;
+  if (status === "running" && remainingMs !== null && remainingMs > 0) {
+    const cal = extra.calibration?.[bucketOf(workDone)];
+    let lo: number | undefined;
+    let hi: number | undefined;
+    if (cal && cal.n >= TIMING.calibrationMin) {
+      // e = (estimated − actual) ÷ actual time left, so actual = estimate ÷ (1 + e).
+      const clamp = (x: number) => Math.min(4, Math.max(-0.8, x));
+      lo = remainingMs / (1 + clamp(cal.hi));
+      hi = remainingMs / (1 + clamp(cal.lo));
+    } else if (perUnit !== null) {
+      const rates = task.steps
+        .filter((st) => st.status === "done" && durations.has(st))
+        .map((st) => durations.get(st)! / w(st))
+        .sort((a, b) => a - b);
+      if (rates.length >= 2) {
+        const few = rates.length < 4;
+        lo = remainingMs * ((few ? rates[0] : percentile(rates, 0.25)) / perUnit);
+        hi = remainingMs * ((few ? rates[rates.length - 1] : percentile(rates, 0.75)) / perUnit);
+      }
+    }
+    if (lo !== undefined && hi !== undefined) {
+      lo = Math.min(lo, remainingMs);
+      hi = Math.max(hi, remainingMs);
+      if (hi - lo >= 20_000 && hi >= 1.5 * Math.max(1000, lo)) [rangeLowAt, rangeHighAt] = [Math.round(now + lo), Math.round(now + hi)];
+    }
   }
 
-  // Stalled: running, but silent for far longer than the current step should take.
+  // Stalled: running, but silent for far longer than the current step should take. A command
+  // being measured live means the work is visibly going on, so it's never stalled.
   let stalled = false;
-  if (status === "running" && left > 0) {
+  if (status === "running" && left > 0 && !commands.length) {
     let limit: number;
     if (runningSteps.length > 1) {
       // Parallel work (subagents) can be silent for a long time; allow for its slowest step.
@@ -248,9 +309,13 @@ export function snapshot(
       startedAt: status !== "running" || st.status !== "pending" ? undefined : st.startedAt ?? (i === currentIdx ? lastAt : undefined),
     })),
     avgStepMs,
-    workDone: totalUnits > 0 ? doneUnits / totalUnits : 0,
+    workDone,
     etaAt,
     remainingMs,
+    plan,
+    overrun: status === "running" && overrun,
+    currentLeftMs,
+    commands,
     basis,
     stalled,
     idleMs,
@@ -362,7 +427,32 @@ export interface AccuracyEntry {
  */
 export class Accuracy {
   static readonly MAX = 500;
+  private cal: { mtime: number; value: Calibration } | null = null;
   constructor(private file: string) {}
+
+  /**
+   * How far off past estimates were at each point of a task (20th and 80th percentile of
+   * the error), so the range shown reflects how this estimator actually does for this user.
+   */
+  calibration(): Calibration {
+    let mtime = 0;
+    try {
+      mtime = statSync(this.file).mtimeMs;
+    } catch {
+      return [];
+    }
+    if (this.cal?.mtime === mtime) return this.cal.value;
+    const entries = this.load().slice(-200);
+    const value: Calibration = [0, 1, 2, 3].map((b) => {
+      const errs = entries
+        .map((en) => en.points.find((p) => bucketOf(p.w) === b && p.b !== "guess")?.e)
+        .filter((e): e is number => typeof e === "number")
+        .sort((a, z) => a - z);
+      return errs.length ? { lo: percentile(errs, 0.2), hi: percentile(errs, 0.8), n: errs.length } : undefined;
+    });
+    this.cal = { mtime, value };
+    return value;
+  }
 
   load(): AccuracyEntry[] {
     try {
@@ -450,6 +540,7 @@ export class TaskStore {
   private noOwner: boolean;
   readonly history?: History;
   readonly accuracy?: Accuracy;
+  readonly commands?: CommandHistory;
 
   constructor(opts: StoreOptions = {}) {
     this.dir = opts.dir;
@@ -460,7 +551,40 @@ export class TaskStore {
       mkdirSync(this.dir, { recursive: true });
       this.history = new History(join(this.dir, ".history.json"));
       this.accuracy = new Accuracy(join(this.dir, ".accuracy.json"));
+      this.commands = new CommandHistory(join(this.dir, ".commands.json"));
     }
+  }
+
+  /** Commands running now that belong to this task, with what's known about how long they take. */
+  private liveCommands(t: Task, now: number, all: Task[]): LiveCommand[] {
+    if (!this.dir || t.status !== "running") return [];
+    const entries = readLive(this.dir, now);
+    if (!entries.length) return [];
+    const running = all.filter((u) => u.status === "running");
+    const under = (cwd: string | undefined, project: string | undefined) => !!cwd && !!project && (cwd === project || cwd.startsWith(project + sep));
+    const mine = (e: LiveEntry) => {
+      if (e.taskId) return e.taskId === t.id;
+      if (e.session) return e.session === t.session;
+      // Unlinked: the running task in that folder, or the only running task.
+      const inFolder = running.filter((u) => under(e.cwd, u.project));
+      if (inFolder.length) return inFolder.sort((a, z) => z.updatedAt - a.updatedAt)[0].id === t.id;
+      return running.length === 1 && running[0].id === t.id;
+    };
+    return entries
+      .filter((e) => mine(e) && e.startedAt >= t.startedAt - 5000)
+      .map((e) => {
+        const elapsed = Math.max(0, now - e.startedAt);
+        const past = this.commands?.stats(e.fp, e.project ?? t.project);
+        let fraction = e.fraction ?? null;
+        if (fraction === null && past?.medianLines && e.lines) fraction = Math.min(0.95, e.lines / past.medianLines);
+        let expectMs: number | null = past?.medianMs ?? null;
+        // Progress the command reports itself beats its past runs once it has moved a bit.
+        if (e.fraction != null && e.fraction >= 0.05 && elapsed >= 3000) {
+          const fromProgress = elapsed / e.fraction;
+          expectMs = expectMs === null ? fromProgress : e.fraction * fromProgress + (1 - e.fraction) * expectMs;
+        }
+        return { label: e.label, startedAt: e.startedAt, fraction, expectMs: expectMs === null ? null : Math.round(expectMs) };
+      });
   }
 
   private isLive(t: Task, now = Date.now(), all?: Task[]) {
@@ -478,7 +602,12 @@ export class TaskStore {
     if (t.status === "running" && !resolved && now - t.updatedAt > TIMING.replacedAfterMs) {
       replaced = all.some((u) => u.id !== t.id && u.source === t.source && u.ownerPid === t.ownerPid && u.session === t.session && u.startedAt > t.updatedAt);
     }
-    return snapshot(t, now, processAlive, { replaced, history: this.history?.stats(t.project) });
+    return snapshot(t, now, processAlive, {
+      replaced,
+      history: this.history?.stats(t.project),
+      commands: this.liveCommands(t, now, all),
+      calibration: this.accuracy?.calibration(),
+    });
   }
 
   /**

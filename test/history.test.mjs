@@ -60,7 +60,7 @@ test("end to end: the second run in the same project starts with an estimate", a
     return s.content[0].text;
   };
   const first = await run();
-  assert.match(first, /estimating after the first step/);
+  assert.match(first, /measuring, no estimate yet/);
   await run();
   const third = await run();
   assert.match(third, /left \(from past runs\)/, third);

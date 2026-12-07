@@ -38,7 +38,7 @@ export interface Prediction {
   /** Share of the work done then, 0–1. */
   w: number;
   etaAt: number;
-  basis: "measured" | "history" | "guess";
+  basis: "measured" | "history" | "guess" | "live";
 }
 
 export interface Task {
@@ -101,10 +101,18 @@ export interface Snapshot {
   workDone: number;
   /** Projected finish time (epoch ms). Views count down to this between updates. */
   etaAt: number | null;
-  /** etaAt - now. Negative means the current step is running over the estimate. */
+  /** etaAt - now. Never negative: a step that runs long pushes the finish time out. Null while measuring. */
   remainingMs: number | null;
+  /** How to recompute the time left at any moment (the dashboard ticks with it). Null while measuring. */
+  plan: LivePlan | null;
+  /** A running step has taken longer than expected. */
+  overrun: boolean;
+  /** Time left for the step(s) running now, when that's known but the rest isn't yet. */
+  currentLeftMs: number | null;
+  /** Commands running now for this task (builds, tests), measured live. */
+  commands: LiveCommand[];
   /** "measured" once a step has finished, "guess" when only the agent's estimate exists. */
-  basis: "measured" | "history" | "guess" | "none";
+  basis: "measured" | "history" | "guess" | "live" | "none";
   /** Running, but no update for much longer than the current step should take. */
   stalled: boolean;
   /** Time since the AI last reported anything. */
@@ -135,7 +143,40 @@ export function rangeText(lowMs: number, highMs: number): string {
   return lowMs < 1000 ? `up to ${formatDuration(highMs)}` : `likely ${formatDuration(lowMs)}–${formatDuration(highMs)}`;
 }
 
-type RemainingInput = Pick<Snapshot, "status" | "remainingMs" | "basis" | "left" | "stalled" | "idleMs"> & { rangeLowMs?: number | null; rangeHighMs?: number | null };
+/** Steps running now (each with when it started and how long it should take), plus the work after them. */
+export interface LivePlan {
+  after: number;
+  running: { start: number; expect: number }[];
+}
+
+/** A command running now, measured from its own output or its past runs. */
+export interface LiveCommand {
+  label: string;
+  startedAt: number;
+  /** Share done, from its output ("[412/800]", "51%") or from how much it printed last time. */
+  fraction: number | null;
+  /** Expected total duration of the command, when known. */
+  expectMs: number | null;
+}
+
+/**
+ * Time left for a step that has run `elapsed` ms and was expected to take `expect` ms.
+ * Before the expected time it counts down; past it, slow work tends to keep going, so
+ * the answer stays positive and grows with the time already spent (never "+37s over").
+ * The two parts meet at 80% of the expected time, so the countdown never jumps.
+ */
+export const OVERRUN_FACTOR = 0.25;
+export function stepLeft(elapsed: number, expect: number): number {
+  return Math.max(expect - elapsed, OVERRUN_FACTOR * Math.max(0, elapsed));
+}
+
+/** Time left at `now` for a plan: the slowest running step, then the steps after it. */
+export function planRemaining(p: LivePlan, now: number): number {
+  const running = p.running.length ? Math.max(...p.running.map((r) => stepLeft(now - r.start, r.expect))) : 0;
+  return Math.round(running + p.after);
+}
+
+type RemainingInput = Pick<Snapshot, "status" | "remainingMs" | "basis" | "left" | "stalled" | "idleMs"> & Partial<Pick<Snapshot, "overrun" | "currentLeftMs" | "commands">> & { rangeLowMs?: number | null; rangeHighMs?: number | null };
 
 export function remainingText(s: RemainingInput): string {
   if (s.status === "done") return "finished";
@@ -143,10 +184,12 @@ export function remainingText(s: RemainingInput): string {
   if (s.status === "interrupted") return "interrupted";
   if (s.stalled) return `no update for ${formatDuration(s.idleMs)}`;
   if (s.left === 0) return "all steps done";
-  if (s.remainingMs === null) return "estimating after the first step";
-  if (s.remainingMs < 0) return `running ${formatDuration(-s.remainingMs)} over estimate`;
+  if (s.remainingMs === null) {
+    if (s.currentLeftMs != null) return `this step ~${formatDuration(s.currentLeftMs)} left, the rest not estimated yet`;
+    return "measuring, no estimate yet";
+  }
   const range = s.rangeLowMs != null && s.rangeHighMs != null ? ` (${rangeText(s.rangeLowMs, s.rangeHighMs)})` : "";
-  const why = s.basis === "guess" ? " (initial guess)" : s.basis === "history" ? " (from past runs)" : "";
+  const why = s.overrun ? " (taking longer than expected)" : s.basis === "live" ? " (measured live)" : s.basis === "guess" ? " (initial guess)" : s.basis === "history" ? " (from past runs)" : "";
   return `~${formatDuration(s.remainingMs)} left${range}${why}`;
 }
 
@@ -174,6 +217,27 @@ export function sourceLabel(source?: string): string | undefined {
 /** Key used to match a step with the same step in past runs. */
 export function stepKey(title: string): string {
   return title.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+}
+
+/**
+ * Finds a past step that's clearly the same kind of work under a slightly different title
+ * ("Release build: with CocoaPods" and "Release build: after CocoaPods removal"): same first
+ * word, and most of the words shared.
+ */
+export function similarKey(key: string, known: Iterable<string>): string | undefined {
+  const words = new Set(key.split(" ").filter((w) => w.length > 2 || /\d/.test(w)));
+  if (words.size < 2) return undefined;
+  const first = key.split(" ")[0];
+  let best: { k: string; score: number } | undefined;
+  for (const k of known) {
+    if (k.split(" ")[0] !== first) continue;
+    const other = new Set(k.split(" ").filter((w) => w.length > 2 || /\d/.test(w)));
+    let shared = 0;
+    for (const w of words) if (other.has(w)) shared++;
+    const score = shared / Math.max(words.size, other.size);
+    if (score >= 0.5 && (!best || score > best.score)) best = { k, score };
+  }
+  return best?.k;
 }
 
 /** What past runs say about speed: per size unit, and per step title (both medians, in ms). */

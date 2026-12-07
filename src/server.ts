@@ -17,6 +17,7 @@ export const INSTRUCTIONS = `task-eta shows the user an ETA for multi-step work 
 2. After each step, complete_step with the task_id. Always pass task_id.
 3. Plan changed? add_steps, or complete_step with skipped=true, on the same task. Don't start a second task for the same work.
 Launching subagents? complete_step with start=[their step numbers], then complete each as it returns.
+Long build or test in a shell? Run it as: npx -y task-eta-mcp run --task <task_id> -- <command> (live progress, same output and exit code).
 4. When done, finish_task (outcome "cancelled" if stopped early).
 Lost the task_id? get_progress with no id lists running tasks.`;
 
